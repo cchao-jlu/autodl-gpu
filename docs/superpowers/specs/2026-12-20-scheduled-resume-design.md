@@ -10,7 +10,8 @@ NAS/Docker 无人值守场景下，用户需要"蹲守开机"（等待原主机�
 ## 目标
 
 - 蹲守开机新增"立刻开始 / 每天定时 HH:MM"选择；定时计划持久化、可取消、重启恢复（与蹲守创建计划独立共存）。
-- 定时关机选项配置化，枚举复用创建页：`今晚 23:59 / 8 小时 / 12 小时 / 24 小时 / 不关机`，默认 `今晚 23:59`；**手动开机和定时开机两个模式都显示**。
+- 定时关机选项配置化，枚举复用创建页：`今晚 23:59 / 8 小时 / 12 小时 / 24 小时 / 不关机 / 自定义 HH:MM`，默认 `今晚 23:59`；**手动开机和定时开机两个模式都显示**。选“自定义”时出现一个 `gr.Textbox("22:30")` 输入框（`TIME_PATTERN` 校验），关机时刻按当天/次日语义解释（见 §2）。
+- 同样把**蹲守创建**（猎卡页）的定时关机选项扩为含“自定义 HH:MM”（与开机页同构：枚举 + 自定义输入框 + 共享解析函数），保持两页行为一致——需求方明确要求“蹲守和蹲守开机两个都可以设置”。
 - 开机确认成功（`ResumeAttempt` 达到 done 且实例 status=running）后，按所选关机选项调用 `update_instance_shutdown`（`/api/v1/instance/timed/shutdown`，API 件现成）。
 - 每日循环语义：到点时实例已在运行 → 跳过本轮（不重复开机、不改已有关机设置）并记录；已关机 → 走现有监控流程；凭据失效/配置缺失 → 停本轮、计划保留。
 - 定时开机轮与现有付费操作互斥规则不变：与手动蹲守、套餐抢购通过 `running.state` 与 `package_is_active` 互斥；与每日蹲守创建计划**互不阻塞**（操作对象不同）。
@@ -44,7 +45,8 @@ NAS/Docker 无人值守场景下，用户需要"蹲守开机"（等待原主机�
 resume_schedule_enabled = False
 resume_schedule_time = "07:00"
 resume_instance_uuid = ""      # 定时开机的目标实例
-resume_shutdown_type = "今晚 23:59"   # 枚举同创建页
+resume_shutdown_type = "今晚 23:59"   # 枚举 + "自定义 HH:MM"
+resume_shutdown_custom = ""        # 自定义关机时刻，仅 resume_shutdown_type == "自定义 HH:MM" 时生效
 resume_max_wait_minutes = 120  # 单轮最长等待（分钟），沿用现有默认
 ```
 
@@ -57,7 +59,12 @@ resume_max_wait_minutes = 120  # 单轮最长等待（分钟），沿用现有�
   3. touch `running.state`；deadline = clock() + resume_max_wait_minutes*60。
   4. 复用 `ResumeAttempt(instance_uuid)` 循环（沿用其状态机与 5 秒确认节奏）：done → 调 `update_instance_shutdown(uuid, 由 resume_shutdown_type 计算的 shutdown_at)` → 记录"已设今晚 23:59 关机" → break；`AuthorizeFailed`/`FailedError` → 记录停轮（计划保留）；瞬时读错误 → 重试；deadline 到 → 记录停轮。
   5. finally unlink `running.state`。
-- 关机时间计算函数复用/提取 `wait.py` 现有逻辑为共享 helper（`end_of_day` 已在 `utils/helpers.py`；"N 小时"分支提取为 `shutdown_at_from_type(type_text, now)` 供两处调用）。
+- 关机时间计算函数复用/提取 `wait.py` 现有逻辑为共享 helper：`end_of_day` 已在 `utils/helpers.py`；新写 `shutdown_at_from_type(type_text, now, custom_text=None)` 统一处理枚举 + 自定义：
+  - `今晚 23:59` → `end_of_day(now)`（23:59:59）
+  - `N 小时` → `now + timedelta(hours=N)`
+  - `自定义 HH:MM`（`custom_text` 匹配 `TIME_PATTERN`，否则回退 `end_of_day(now)` 并记录警告）→ 今天该时刻；若已过（`<= now`）则顺延到**明天**同一时刻（“22:30”在 23:00 设置意味着明天 22:30，符合“往后找最近一个该时刻”直觉）
+  - `不关机` → None，不调 API
+  - 猪卡创建页与开机页共用此函数。
 - 关机设置失败（API 拒绝）：记录"开机已成功，但定时关机设置失败，请到官网手动设置"，轮次仍算成功结束（开机是主目标）。
 
 ### 3. UI（`resume_ui.py`）
@@ -65,7 +72,8 @@ resume_max_wait_minutes = 120  # 单轮最长等待（分钟），沿用现有�
 ```
 启动方式： Radio[立刻开始 | 每天定时]
 定时时间： Textbox("07:00")        ← 定时模式显示
-定时关机： Radio[今晚 23:59|8小时|12小时|24小时|不关机]  ← 两模式都显示，默认 今晚 23:59
+定时关机： Radio[今晚 23:59|8小时|12小时|24小时|不关机|自定义 HH:MM]  ← 两模式都显示，默认 今晚 23:59
+自定义时刻： Textbox("22:30")            ← 仅选“自定义”时显示（TIME_PATTERN 校验）
 [ 🔄 开始监控并自动开机 ]  ← 定时模式下变"保存定时开机计划"
 [ 停止监控 ]
 状态行：  已排期：每天 07:00 开机（下次 明天 07:00）[取消定时开机]
@@ -87,6 +95,8 @@ resume_max_wait_minutes = 120  # 单轮最长等待（分钟），沿用现有�
 - C. 定时开机并入蹲守创建的计划槽：语义混淆（一个 HH:MM 触发两个不同操作，取消粒度错）。
 
 ## Review Focus
+
+0. 自定义关机时刻的时间语义：已过则顺延到明天（测试：now=23:00 设“22:30”→ 明天 22:30；now=21:00 设“22:30”→ 今天 22:30）；非法输入回退今晚 23:59 并警告；两页（蹲守创建/蹲守开机）解析结果一致（共享函数单测）。
 
 1. 开机成功但关机设置 API 失败 → 必须显式记录失败并保留轮次成功语义（测试：update_instance_shutdown 抛 FailedError）
 2. 到点时实例已 running → 跳过且**不触碰**其现有关机设置（测试：power_on 与 update_instance_shutdown 均未被调）
