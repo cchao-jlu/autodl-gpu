@@ -45,7 +45,7 @@ docker load < /boot/gpu-hunter-latest.tar.gz
 | --- | --- |
 | Name | `gpu-hunter` |
 | Repository | `gpu-hunter:latest` |
-| Network Type | `bridge` |
+| Network Type | `bridge`（模板已内置默认；若显示 `None` 会导致无法访问，必须改回 `Bridge`） |
 | Host Port 1 | `7860` → Container Port `7860`（TCP） |
 | Host Path 1 | `/mnt/user/appdata/gpu-hunter/data` → Container Path `/app/runtime/data` |
 | Host Path 2 | `/mnt/user/appdata/gpu-hunter/logs` → Container Path `/app/runtime/logs` |
