@@ -12,7 +12,7 @@
 Python 3.11，独立环境 `.venv`。仅监听 `127.0.0.1:7860`。
 Windows 日志备份文件名已去除冒号；启动脚本开启 UTF-8 模式。
 兼容依赖约束在 `requirements-local.txt`；安装版本快照在 `requirements-local.lock.txt`。
-网页登录凭据保存在 `runtime/data/config.json` 的 `web_token` 字段，请勿分享。原开发者 Token 保留在 `token` 字段，不用于普通实例请求。运行数据已加入 Git 忽略规则。
+网页登录凭据保存在 `runtime/data/config.json` 的 `web_token` 字段，请勿分享。原开发者 Token 保留在 `token` 字段，不用于普通实例请求。运行数据已加入 Git 忽略规则。定时开机与定时关机计划同样保存在该文件的 `resume_schedule_*`、`resume_shutdown_*`、`shutdown_instance_custom_time` 字段，请一并勿分享；本地服务重启后两类定时计划均自动恢复。
 后台启动日志在 `runtime/logs/web.stdout.log` 和 `runtime/logs/web.stderr.log`。
 
 ## 重建环境（已安装 uv 时）
