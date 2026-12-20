@@ -18,7 +18,7 @@ from gpuhunter.package_ui import build_package_panel, package_monitor
 from gpuhunter.utils.helpers import json_dumps, validate_email
 from main import LOGS_DIR, logger, DATA_DIR
 
-hunting_scheduler.package_is_active = lambda: package_monitor.snapshot()[0]
+hunting_scheduler._package_is_active = lambda: package_monitor.snapshot()[0]
 hunting_scheduler.restore()
 
 css = """
@@ -443,7 +443,8 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
             if hunt_mode == "now" and (hunting_scheduler.snapshot()[0] or hunting_scheduler.snapshot()[1]):
                 error_messages.append("请先取消或停止定时蹲守。")
             if hunt_mode == "daily":
-                if not re.match(TIME_PATTERN, schedule_time or ""):
+                schedule_time = (schedule_time or "").strip()
+                if not re.fullmatch(TIME_PATTERN, schedule_time):
                     error_messages.append("定时时间格式应为 HH:MM")
                 if hunting_scheduler.snapshot()[1]:
                     error_messages.append("请先停止正在运行的定时蹲守")
@@ -529,7 +530,7 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
 
                 if hunt_mode == "daily":
                     config.schedule_enabled = True
-                    config.schedule_time = schedule_time
+                    config.schedule_time = schedule_time.strip()
                     config.max_hunt_hours = int(max_hunt_hours)
                     # 保存设置
                     config.save()
@@ -653,7 +654,8 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
             elif plan_active:
                 time_text = Config().load().schedule_time
                 next_fire = ""
-                if isinstance(time_text, str) and re.match(TIME_PATTERN, time_text):
+                if isinstance(time_text, str) and re.fullmatch(TIME_PATTERN, time_text.strip()):
+                    time_text = time_text.strip()
                     next_fire = datetime.fromtimestamp(_next_fire(time.time(), time_text)).strftime("%Y-%m-%d %H:%M")
                 if next_fire:
                     status_markdown = gr.Markdown(visible=True, value=f"已排期：每天 {time_text}（下次 {next_fire}）")
