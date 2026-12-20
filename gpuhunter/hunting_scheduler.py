@@ -1,8 +1,12 @@
-"""Daily scheduled hunting plan lifecycle: schedule, cancel, persist, restore, wait-until-fire.
+"""Daily scheduled hunting plan lifecycle and round execution.
 
-The plan lifecycle mirrors ResumeMonitor's Lock/Event/daemon-thread skeleton. The
-hunting round itself (`_run_round`) is implemented in a later task; today it is a
-placeholder so the fire loop is testable end to end.
+The plan lifecycle (schedule, cancel_plan, persist, restore, stop_run) mirrors
+ResumeMonitor's Lock/Event/daemon-thread skeleton. The daemon worker (`_run`)
+waits until the configured HH:MM fires each day, then runs one synchronous
+hunting round (`_run_round`) via try_to_create_instances. The round touches
+running.state to mutually exclude manual hunts, caps itself at
+config.max_hunt_hours, retries transient network errors, and stops on hard
+failures while keeping the daily plan alive.
 """
 
 import os
@@ -11,6 +15,7 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import requests
 
@@ -214,13 +219,13 @@ class HuntingScheduler:
         finally:
             with self._lock:
                 self._round_active = False
-            if os.path.exists(running_file):
-                os.unlink(running_file)
+            # stop_run() races on this file; unlink(missing_ok=True) keeps both sides safe.
+            Path(running_file).unlink(missing_ok=True)
 
     def stop_run(self):
         # Idempotent: the running round exits at its next file/deadline checkpoint.
+        # unlink(missing_ok=True) avoids a TOCTOU race with the round's finally block.
         running_file = os.path.join(self._state_dir, "running.state")
-        if os.path.exists(running_file):
-            os.unlink(running_file)
+        Path(running_file).unlink(missing_ok=True)
 
 hunting_scheduler = HuntingScheduler()
