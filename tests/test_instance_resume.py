@@ -1,6 +1,7 @@
 import os
 import threading
 import unittest
+from datetime import datetime
 from unittest.mock import Mock, patch
 
 import requests
@@ -9,6 +10,7 @@ os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"
 
 from gpuhunter.autodl_client import AutodlClient, FailedError
 from gpuhunter.instance_resume import ResumeAttempt, ResumeMonitor
+from gpuhunter.utils.shutdown import shutdown_at_from_type
 
 
 def instance(**changes):
@@ -197,6 +199,37 @@ class ResumeMonitorTests(unittest.TestCase):
         self.assertEqual(self.client.get_instance.call_count, 2)
         self.client.power_on_instance.assert_called_once()
         self.assertIn("尚未确认", self.monitor.snapshot()[1])
+
+    def test_start_with_shutdown_type_books_instance_shutdown_after_done(self):
+        # scheduled-resume Task 4: when a shutdown choice is supplied, the done branch
+        # books it on the same client before the monitor ends normally.
+        self.client.get_instance.return_value = instance(status="running")
+        self.monitor._run("test-original-instance", 30, 120,
+                          shutdown_type="今晚 23:59", shutdown_custom="")
+        expected = shutdown_at_from_type("今晚 23:59", datetime.now(), "")
+        self.client.update_instance_shutdown.assert_called_once_with(
+            "test-original-instance", expected)
+        self.assertIn("已设置实例定时关机", self.monitor.snapshot()[1])
+
+    def test_shutdown_api_failure_is_recorded_but_monitor_still_ends_normally(self):
+        # A failed shutdown booking must not turn a finished monitor into an error:
+        # the power-on already succeeded.
+        self.client.get_instance.return_value = instance(status="running")
+        self.client.update_instance_shutdown.side_effect = FailedError("关机设置失败")
+        self.monitor._run("test-original-instance", 30, 120, shutdown_type="8 小时")
+        self.assertIn("定时关机设置失败", self.monitor.snapshot()[1])
+
+    def test_start_rejects_when_scheduled_round_is_active(self):
+        # Direction 2 of the two-way mutex: a scheduled resume round owns the
+        # instance; the manual monitor must refuse to start.
+        self.monitor._active = False
+        with self.assertRaises(ValueError) as caught:
+            self.monitor.start(
+                "test-original-instance", 30, 120, True,
+                scheduled_round_active=lambda: True)
+        self.assertIn("定时开机轮正在运行", str(caught.exception))
+        self.client.get_instance.assert_not_called()
+        self.assertFalse(self.monitor.snapshot()[0])
 
 
 class ResumeClientTests(unittest.TestCase):

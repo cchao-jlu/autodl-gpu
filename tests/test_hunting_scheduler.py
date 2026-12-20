@@ -8,9 +8,10 @@ from unittest.mock import Mock, patch
 import requests
 
 import gpuhunter.data_object as data_object
-from gpuhunter.autodl_client import FailedError
+from gpuhunter.autodl_client import AutodlClient, FailedError
 from gpuhunter.data_object import Config
 from gpuhunter.hunting_scheduler import HuntingScheduler, _next_fire
+from gpuhunter.utils.shutdown import shutdown_at_from_type
 
 
 class ConfigScheduleFieldsTests(unittest.TestCase):
@@ -583,6 +584,137 @@ class SchedulerDualSlotTests(unittest.TestCase):
         self.scheduler.restore()
         self.assertFalse(self.scheduler.resume_snapshot()[0])
         self.assertFalse(Config().load().resume_schedule_enabled)
+
+
+def resume_instance(**changes):
+    # Minimal Autodl instance payload accepted by ResumeAttempt.step (mirrors
+    # the instance() helper in tests.test_instance_resume).
+    return dict({
+        "uuid": "test-original-instance", "machine_id": "test-original-host", "machine_alias": "测试机",
+        "status": "shutdown", "charge_type": "payg", "req_gpu_amount": 1, "gpu_idle_num": 0,
+        "start_mode": "gpu", "disk_health_status": "normal",
+    }, **changes)
+
+
+class ResumeRoundTests(unittest.TestCase):
+    # Scheduled-resume Task 4: _run_resume_round runs synchronously like the hunt
+    # round (RoundExecutionTests); the resume client is injected via the
+    # resume_client_factory constructor kwarg.
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.tempdir = self.temp.name
+        data_patcher = patch.object(data_object, "DATA_DIR", self.tempdir)
+        data_patcher.start()
+        self.addCleanup(data_patcher.stop)
+        logger_patcher = patch("gpuhunter.hunting_scheduler.logger")
+        logger_patcher.start()
+        self.addCleanup(logger_patcher.stop)
+        self.now = [datetime.now().replace(hour=8, minute=0, second=0, microsecond=0).timestamp()]
+        self.client = Mock(spec=AutodlClient)
+        self.scheduler = HuntingScheduler(
+            clock=lambda: self.now[0], state_dir=self.tempdir, hunt=Mock(),
+            resume_client_factory=lambda: self.client,
+        )
+        self.addCleanup(self.cleanup_scheduler)
+        self.running_file = Path(self.tempdir, "running.state")
+
+    def cleanup_scheduler(self):
+        self.scheduler.cancel_plan()
+        self.scheduler.cancel_resume_plan()
+        for slot_thread in (self.scheduler._thread, self.scheduler._slots["resume"].thread):
+            if slot_thread is not None:
+                slot_thread.join(timeout=2)
+
+    def write_resume_config(self, **overrides):
+        fields = dict(
+            web_token="test-web-token", resume_instance_uuid="test-original-instance",
+            resume_interval_seconds=30, resume_shutdown_type="今晚 23:59",
+            resume_shutdown_custom="", resume_max_wait_minutes=120,
+        )
+        fields.update(overrides)
+        config = Config()
+        for key, value in fields.items():
+            setattr(config, key, value)
+        config.save()
+
+    def test_resume_round_skips_when_running_state_exists(self):
+        # Direction 1 of the mutex: a manual hunt holds running.state; the resume
+        # round must skip without any API traffic and leave the file untouched.
+        self.write_resume_config()
+        self.running_file.touch()
+        self.scheduler._run_resume_round()
+        self.client.get_instance.assert_not_called()
+        self.client.power_on_instance.assert_not_called()
+        self.client.update_instance_shutdown.assert_not_called()
+        self.assertIn("已有蹲守轮正在运行", self.scheduler.resume_snapshot()[2])
+        self.assertTrue(self.running_file.exists())
+
+    def test_resume_round_success_sets_instance_shutdown(self):
+        # step() reports the instance already running: the round succeeds and books
+        # the configured shutdown, then clears running.state and round_active.
+        self.write_resume_config()
+        self.client.get_instance.return_value = resume_instance(status="running")
+        self.scheduler._run_resume_round()
+        expected = shutdown_at_from_type("今晚 23:59", datetime.now(), "")
+        self.client.update_instance_shutdown.assert_called_once_with(
+            "test-original-instance", expected)
+        self.assertIn("已设置实例定时关机", self.scheduler.resume_snapshot()[2])
+        self.assertFalse(self.running_file.exists())
+        self.assertFalse(self.scheduler.resume_snapshot()[1])
+
+    def test_resume_round_reports_shutdown_api_failure_but_succeeds(self):
+        # A failed shutdown booking must not fail the round: the power-on already
+        # succeeded; the user is pointed at the web console instead.
+        self.write_resume_config()
+        self.client.get_instance.return_value = resume_instance(status="running")
+        self.client.update_instance_shutdown.side_effect = FailedError("关机设置失败")
+        self.scheduler._run_resume_round()
+        self.assertIn("定时关机设置失败", self.scheduler.resume_snapshot()[2])
+        self.assertFalse(self.running_file.exists())
+        self.assertFalse(self.scheduler.resume_snapshot()[1])
+
+    def test_resume_round_skips_on_missing_config(self):
+        # Web token and target instance are both required before any API traffic.
+        for overrides, expected in (
+            (dict(web_token=""), "网页登录凭据"),
+            (dict(resume_instance_uuid=""), "要开机的实例"),
+        ):
+            with self.subTest(**overrides):
+                self.write_resume_config(**overrides)
+                self.client.reset_mock()
+                self.scheduler._run_resume_round()
+                self.client.get_instance.assert_not_called()
+                self.assertIn("跳过本轮开机", self.scheduler.resume_snapshot()[2])
+                self.assertIn(expected, self.scheduler.resume_snapshot()[2])
+                self.assertFalse(self.running_file.exists())
+
+    def test_resume_round_skips_when_manual_monitor_active(self):
+        # Direction 1 again: a manual ResumeMonitor owns the instance; skip.
+        self.write_resume_config()
+        self.scheduler._resume_monitor_is_active = lambda: True
+        self.scheduler._run_resume_round()
+        self.client.get_instance.assert_not_called()
+        self.assertIn("手动开机监控正在运行", self.scheduler.resume_snapshot()[2])
+        self.assertFalse(self.running_file.exists())
+
+    def test_resume_round_stops_at_deadline(self):
+        # One scan that pushes the fake clock past resume_max_wait_minutes must end
+        # the round at the deadline checkpoint without ever pacing a wait.
+        self.write_resume_config()
+
+        def read(_):
+            self.now[0] += 121 * 60
+            return resume_instance()
+
+        self.client.get_instance.side_effect = read
+        pace = Mock()
+        with patch("gpuhunter.hunting_scheduler._new_event", return_value=pace, create=True):
+            self.scheduler._run_resume_round()
+        self.client.power_on_instance.assert_not_called()
+        pace.wait.assert_not_called()
+        self.assertIn("已达到最长等待", self.scheduler.resume_snapshot()[2])
+        self.assertFalse(self.running_file.exists())
 
 
 if __name__ == "__main__":
