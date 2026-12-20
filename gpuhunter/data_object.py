@@ -72,6 +72,9 @@ class Config(DataObjectMixin):
     shutdown_instance_after_hours = 0
     shutdown_instance_today = True
     shutdown_hunter_after_finished = False
+    schedule_enabled = False
+    schedule_time = "07:55"
+    max_hunt_hours = 6
     retry_interval_seconds = 30
     mail_notify = False
     mail_receipt = ""
