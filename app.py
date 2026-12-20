@@ -747,7 +747,7 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
         gr_shutdown_time_type.change(
             update_shutdown_time_accordion,
             [gr_shutdown_time_type],
-            [gr_shutdown_time_accordion],
+            [gr_shutdown_time_accordion, gr_shutdown_custom_time],
             show_progress=False,
         )
 
