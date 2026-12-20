@@ -2,11 +2,13 @@ import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta
-from datetime import time as dt_time
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import requests
+
 import gpuhunter.data_object as data_object
+from gpuhunter.autodl_client import FailedError
 from gpuhunter.data_object import Config
 from gpuhunter.hunting_scheduler import HuntingScheduler, _next_fire
 
@@ -161,6 +163,174 @@ class ScheduleLifecycleTests(unittest.TestCase):
         self.scheduler.restore()
         self.assertFalse(self.scheduler.snapshot()[0])
         self.assertFalse(Config().load().schedule_enabled)
+
+
+class RoundExecutionTests(unittest.TestCase):
+    # Round tests call _run_round synchronously (the ResumeMonitor._run precedent):
+    # hunt is an injected Mock, DATA_DIR/state_dir point at a tempdir, the fake clock
+    # only moves when a test advances it.
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.tempdir = self.temp.name
+        data_patcher = patch.object(data_object, "DATA_DIR", self.tempdir)
+        data_patcher.start()
+        self.addCleanup(data_patcher.stop)
+        logger_patcher = patch("gpuhunter.hunting_scheduler.logger")
+        logger_patcher.start()
+        self.addCleanup(logger_patcher.stop)
+        self.now = [datetime.now().replace(hour=8, minute=0, second=0, microsecond=0).timestamp()]
+        self.scheduler = HuntingScheduler(
+            clock=lambda: self.now[0], state_dir=self.tempdir, hunt=Mock(),
+        )
+        self.addCleanup(self.cleanup_scheduler)
+        self.running_file = Path(self.tempdir, "running.state")
+
+    def cleanup_scheduler(self):
+        self.scheduler.cancel_plan()
+        if self.scheduler._thread is not None:
+            self.scheduler._thread.join(timeout=2)
+
+    def write_valid_config(self, **overrides):
+        fields = dict(
+            web_token="test-web-token", gpu_type_names=["RTX 4090"], region_names=["华北区"],
+            instance_num=1, image_category="base", base_image_uuid="test-base-uuid",
+            shared_image_keyword="", private_image_uuid="",
+            max_hunt_hours=6, retry_interval_seconds=30,
+        )
+        fields.update(overrides)
+        config = Config()
+        for key, value in fields.items():
+            setattr(config, key, value)
+        config.save()
+
+    def test_round_success(self):
+        # hunt is called exactly once with allow_host_shutdown=False; running.state
+        # exists during the round and is gone afterwards; round_active returns False.
+        self.write_valid_config()
+        rounds = []
+        def hunt(allow_host_shutdown):
+            rounds.append((allow_host_shutdown, self.running_file.exists(), self.scheduler.snapshot()[1]))
+            return True
+        self.scheduler._hunt.side_effect = hunt
+        self.scheduler._run_round()
+        self.assertEqual(rounds, [(False, True, True)])
+        self.assertFalse(self.running_file.exists())
+        self.assertFalse(self.scheduler.snapshot()[1])
+
+    def test_round_skips_when_running_state_exists(self):
+        # A manual run holds running.state: skip without touching the file or hunting.
+        self.write_valid_config()
+        self.running_file.touch()
+        self.scheduler._run_round()
+        self.scheduler._hunt.assert_not_called()
+        self.assertIn("手动蹲守正在运行，跳过本轮", self.scheduler.snapshot()[2])
+        self.assertTrue(self.running_file.exists())
+
+    def test_round_skips_when_package_active(self):
+        # Package rush-buy owns the paid-operation mutex: skip the round entirely.
+        self.write_valid_config()
+        self.scheduler._package_is_active = lambda: True
+        self.scheduler._run_round()
+        self.scheduler._hunt.assert_not_called()
+        self.assertIn("套餐抢购", self.scheduler.snapshot()[2])
+        self.assertFalse(self.running_file.exists())
+
+    def test_round_skips_on_missing_config(self):
+        # Every required field is enforced per image_category before any hunt call.
+        cases = [
+            (dict(web_token=""), "网页登录凭据"),
+            (dict(gpu_type_names=[]), "显卡型号"),
+            (dict(region_names=[]), "地区"),
+            (dict(instance_num=0), "主机数量"),
+            (dict(instance_num=21), "主机数量"),
+            (dict(image_category=""), "启动镜像"),
+            (dict(image_category="base", base_image_uuid=""), "请选择镜像"),
+            (dict(image_category="shared", shared_image_keyword=""), "请选择镜像"),
+            (dict(image_category="private", private_image_uuid=""), "请选择镜像"),
+        ]
+        for overrides, expected in cases:
+            with self.subTest(**overrides):
+                self.write_valid_config(**overrides)
+                self.scheduler._hunt.reset_mock()
+                self.scheduler._run_round()
+                self.scheduler._hunt.assert_not_called()
+                self.assertIn(expected, self.scheduler.snapshot()[2])
+                self.assertFalse(self.running_file.exists())
+
+    def test_round_retries_on_request_exception(self):
+        # A network blip must not kill the round: retry after retry_interval_seconds.
+        self.write_valid_config()
+        waits = []
+        def record_wait(seconds):
+            waits.append(seconds)
+            return False
+        self.scheduler._hunt.side_effect = [requests.ConnectionError("网络中断"), True]
+        with patch.object(self.scheduler._plan_stop, "wait", side_effect=record_wait):
+            self.scheduler._run_round()
+        self.assertEqual(self.scheduler._hunt.call_count, 2)
+        self.scheduler._hunt.assert_called_with(allow_host_shutdown=False)
+        self.assertEqual(waits, [30])
+
+    def test_round_stops_on_failed_error(self):
+        # A permanent API error (e.g. balance) must end the round, keep the plan,
+        # surface the reason, and clear running.state.
+        self.write_valid_config()
+        self.scheduler._hunt.side_effect = FailedError("余额不足")
+        self.scheduler._run_round()
+        self.scheduler._hunt.assert_called_once_with(allow_host_shutdown=False)
+        self.assertIn("余额不足", self.scheduler.snapshot()[2])
+        self.assertFalse(self.running_file.exists())
+
+    def test_round_stops_at_deadline(self):
+        # Each hunt call burns more than max_hunt_hours of fake clock: the loop must
+        # end after the first attempt without ever waiting.
+        self.write_valid_config(max_hunt_hours=1)
+        def burn_deadline_and_lose(allow_host_shutdown):
+            self.now[0] += 4000  # > 1 * 3600
+            return False
+        self.scheduler._hunt.side_effect = burn_deadline_and_lose
+        with patch.object(self.scheduler._plan_stop, "wait", side_effect=lambda seconds: False) as wait:
+            self.scheduler._run_round()
+        self.assertEqual(self.scheduler._hunt.call_count, 1)
+        wait.assert_not_called()
+        self.assertIn("最长", self.scheduler.snapshot()[2])
+        self.assertFalse(self.running_file.exists())
+
+    def test_stop_run_ends_round(self):
+        # stop_run() unlinks running.state; the round exits at its next checkpoint
+        # instead of hunting again.
+        self.write_valid_config()
+        def unlink_state_and_lose(allow_host_shutdown):
+            self.running_file.unlink()  # simulates stop_run() from the UI thread
+            return False
+        self.scheduler._hunt.side_effect = unlink_state_and_lose
+        self.scheduler._run_round()
+        self.scheduler._hunt.assert_called_once()
+        self.assertFalse(self.running_file.exists())
+
+    def test_cancel_during_round_lets_round_finish(self):
+        # Real worker thread, unpatched _run_round: cancel_plan() mid-round must not
+        # interrupt the hunt; the round finishes and the plan reports inactive.
+        self.write_valid_config()
+        entered = threading.Event()
+        release = threading.Event()
+        def blocking_hunt(allow_host_shutdown):
+            entered.set()
+            release.wait(timeout=5)
+            return True
+        self.scheduler._hunt.side_effect = blocking_hunt
+        # Fire time equals the fake now (08:00:00), so the worker enters _run_round
+        # on its first loop pass without any wait.
+        self.scheduler.schedule("08:00")
+        thread = self.scheduler._thread
+        self.assertTrue(entered.wait(timeout=2), "round did not start")
+        self.scheduler.cancel_plan()
+        self.assertTrue(thread.is_alive(), "cancel must not interrupt a running round")
+        release.set()
+        thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(self.scheduler.snapshot()[0])
 
 
 if __name__ == "__main__":

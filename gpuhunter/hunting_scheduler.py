@@ -12,6 +12,9 @@ import time
 from collections import deque
 from datetime import datetime, timedelta
 
+import requests
+
+from gpuhunter.autodl_client import FailedError
 from gpuhunter.commands.wait import try_to_create_instances
 from gpuhunter.data_object import Config
 from main import DATA_DIR, logger
@@ -87,7 +90,7 @@ class HuntingScheduler:
             self._record("定时蹲守未启用。")
             return
         time_text = config.schedule_time
-        if not isinstance(time_text, str) or not re.match(TIME_PATTERN, time_text):
+        if not isinstance(time_text, str) or not re.fullmatch(TIME_PATTERN, time_text):
             self._record(f"已跳过无效的定时时间 {time_text!r}，请在设置中重新开启。")
             return
         hour, minute = (int(part) for part in time_text.split(":"))
@@ -144,8 +147,80 @@ class HuntingScheduler:
                 if stop is self._plan_stop:
                     self._plan_active = False
 
-    def _run_round(self):
-        raise NotImplementedError
+    def _missing_config_reason(self, config):
+        # Mirrors the required fields enforced by app.py hunting_start; a scheduled
+        # round must skip (not guess) when any of them is missing.
+        if not config.web_token:
+            return "缺少网页登录凭据，请先在设置中填写并验证。"
+        if not config.gpu_type_names:
+            return "未选择显卡型号，请在设置中配置后重试。"
+        if not config.region_names:
+            return "未选择地区，请在设置中配置后重试。"
+        if not isinstance(config.instance_num, int) or not 1 <= config.instance_num <= 20:
+            return "GPU 主机数量无效（须为 1-20），请在设置中修正。"
+        if not config.image_category:
+            return "未选择启动镜像，请在设置中配置后重试。"
+        if config.image_category == "base" and not config.base_image_uuid \
+                or config.image_category == "shared" and not config.shared_image_keyword \
+                or config.image_category == "private" and not config.private_image_uuid:
+            return "请选择镜像（当前镜像类别缺少对应的镜像字段）。"
+        return None
 
+    def _run_round(self):
+        # Synchronous single round; runs on the worker thread in production and is
+        # called directly by tests. cancel_plan must NOT interrupt a live round:
+        # this method never checks self._plan_stop.
+        config = Config().load()
+        reason = self._missing_config_reason(config)
+        if reason:
+            self._record(f"配置不完整，跳过本轮蹲守：{reason}")
+            return
+        running_file = os.path.join(self._state_dir, "running.state")
+        if os.path.exists(running_file):
+            self._record("手动蹲守正在运行，跳过本轮。")
+            return
+        if self._package_is_active is not None and self._package_is_active():
+            self._record("套餐抢购正在运行，跳过本轮蹲守。")
+            return
+        open(running_file, "a").close()
+        with self._lock:
+            self._round_active = True
+        try:
+            deadline = self._clock() + config.max_hunt_hours * 3600
+            while True:
+                try:
+                    if self._hunt(allow_host_shutdown=False):
+                        self._record("本轮蹲守成功创建实例。")
+                        break
+                except requests.RequestException as error:
+                    # Transient network trouble: retry until the deadline caps us.
+                    self._record(f"网络异常，稍后重试：{error}")
+                except FailedError as error:
+                    self._record(f"蹲守失败，已停止本轮（计划保留）：{error}")
+                    break
+                except Exception as error:
+                    self._record(f"蹲守出现意外错误，已停止本轮：{error}")
+                    break
+                if not os.path.exists(running_file):
+                    self._record("蹲守已被停止，本轮结束。")
+                    break
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    self._record(f"已达到最长蹲守时间 {config.max_hunt_hours} 小时，本轮结束。")
+                    break
+                # stop_run() unlinks running.state; wait returns early only via the
+                # plan-stop event, which the round deliberately ignores.
+                self._plan_stop.wait(min(config.retry_interval_seconds, remaining))
+        finally:
+            with self._lock:
+                self._round_active = False
+            if os.path.exists(running_file):
+                os.unlink(running_file)
+
+    def stop_run(self):
+        # Idempotent: the running round exits at its next file/deadline checkpoint.
+        running_file = os.path.join(self._state_dir, "running.state")
+        if os.path.exists(running_file):
+            os.unlink(running_file)
 
 hunting_scheduler = HuntingScheduler()
