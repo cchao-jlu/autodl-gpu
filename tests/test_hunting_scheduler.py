@@ -295,7 +295,9 @@ class RoundExecutionTests(unittest.TestCase):
         self.running_file.touch()
         self.scheduler._run_round()
         self.scheduler._hunt.assert_not_called()
-        self.assertIn("手动蹲守正在运行，跳过本轮", self.scheduler.snapshot()[2])
+        # Message must not attribute the holder to a manual hunt: the holder can
+        # equally be the scheduled resume round (final-review Fix 2).
+        self.assertIn("已有蹲守轮或定时开机轮正在运行，跳过本轮", self.scheduler.snapshot()[2])
         self.assertTrue(self.running_file.exists())
 
     def test_round_skips_when_package_active(self):
@@ -671,6 +673,20 @@ class ResumeRoundTests(unittest.TestCase):
         self.client.update_instance_shutdown.side_effect = FailedError("关机设置失败")
         self.scheduler._run_resume_round()
         self.assertIn("定时关机设置失败", self.scheduler.resume_snapshot()[2])
+        self.assertFalse(self.running_file.exists())
+        self.assertFalse(self.scheduler.resume_snapshot()[1])
+
+    def test_resume_round_survives_shutdown_booking_network_error(self):
+        # A network error during the booking call (raw requests.RequestException,
+        # not FailedError) must not escape the round and kill the daily plan
+        # thread: the round still succeeds, records the console pointer, clears
+        # running.state, and leaves the plan armed.
+        self.write_resume_config()
+        self.client.get_instance.return_value = resume_instance(status="running")
+        self.client.update_instance_shutdown.side_effect = requests.ConnectionError("网络断开")
+        self.scheduler._run_resume_round()
+        self.assertIn("开机成功", self.scheduler.resume_snapshot()[2])
+        self.assertIn("请到官网手动设置", self.scheduler.resume_snapshot()[2])
         self.assertFalse(self.running_file.exists())
         self.assertFalse(self.scheduler.resume_snapshot()[1])
 

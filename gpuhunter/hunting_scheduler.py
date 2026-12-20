@@ -295,13 +295,17 @@ class HuntingScheduler:
             self._record(f"配置不完整，跳过本轮蹲守：{reason}")
             return
         running_file = os.path.join(self._state_dir, "running.state")
-        if os.path.exists(running_file):
-            self._record("手动蹲守正在运行，跳过本轮。")
-            return
         if self._package_is_active is not None and self._package_is_active():
             self._record("套餐抢购正在运行，跳过本轮蹲守。")
             return
-        open(running_file, "a").close()
+        # Atomic claim: "x" fails when the other round (or a manual hunt) created
+        # the file between our checks and the create, so two rounds firing in the
+        # same instant can never both pass an exists-check and run concurrently.
+        try:
+            open(running_file, "x").close()
+        except FileExistsError:
+            self._record("已有蹲守轮或定时开机轮正在运行，跳过本轮。")
+            return
         with self._lock:
             self._slots[HUNT_SLOT].round_active = True
         # Pace on a local event that cancel_plan never sets: sleeping on
@@ -368,16 +372,20 @@ class HuntingScheduler:
             self._record_on(RESUME_SLOT, f"配置不完整，跳过本轮开机：{reason}")
             return
         running_file = os.path.join(self._state_dir, "running.state")
-        if os.path.exists(running_file):
-            self._record_on(RESUME_SLOT, "已有蹲守轮正在运行，跳过本轮开机。")
-            return
         if self._package_is_active is not None and self._package_is_active():
             self._record_on(RESUME_SLOT, "套餐抢购正在运行，跳过本轮开机。")
             return
         if self._resume_monitor_is_active is not None and self._resume_monitor_is_active():
             self._record_on(RESUME_SLOT, "手动开机监控正在运行，跳过本轮开机。")
             return
-        open(running_file, "a").close()
+        # Atomic claim: "x" fails when the other round (or a manual hunt) created
+        # the file between our checks and the create, so two rounds firing in the
+        # same instant can never both pass an exists-check and run concurrently.
+        try:
+            open(running_file, "x").close()
+        except FileExistsError:
+            self._record_on(RESUME_SLOT, "已有蹲守轮正在运行，跳过本轮开机。")
+            return
         with self._lock:
             self._slots[RESUME_SLOT].round_active = True
         pace = _new_event()
@@ -429,7 +437,7 @@ class HuntingScheduler:
             return
         try:
             client.update_instance_shutdown(config.resume_instance_uuid, shutdown_at)
-        except FailedError:
+        except (FailedError, requests.RequestException):
             self._record_on(RESUME_SLOT, "开机成功，但定时关机设置失败，请到官网手动设置。")
         else:
             self._record_on(RESUME_SLOT, f"已设置实例定时关机：{shutdown_at:%Y-%m-%d %H:%M}")

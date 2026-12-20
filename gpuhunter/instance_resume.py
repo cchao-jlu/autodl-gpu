@@ -241,7 +241,7 @@ class ResumeMonitor:
             return
         try:
             client.update_instance_shutdown(instance_uuid, shutdown_at)
-        except FailedError:
+        except (FailedError, requests.RequestException):
             self._record("开机成功，但定时关机设置失败，请到官网手动设置。")
         else:
             self._record(f"已设置实例定时关机：{shutdown_at:%Y-%m-%d %H:%M}")
