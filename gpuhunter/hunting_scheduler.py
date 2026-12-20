@@ -29,9 +29,8 @@ import requests
 from gpuhunter.autodl_client import FailedError
 from gpuhunter.commands.wait import try_to_create_instances
 from gpuhunter.data_object import Config
+from gpuhunter.utils.shutdown import TIME_PATTERN  # re-exported (moved here from this module, Task 2)
 from main import DATA_DIR, logger
-
-TIME_PATTERN = r"^([01]\d|2[0-3]):([0-5]\d)$"
 
 HUNT_SLOT = "hunt"
 RESUME_SLOT = "resume"
