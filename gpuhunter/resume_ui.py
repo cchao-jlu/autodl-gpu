@@ -200,7 +200,7 @@ def build_resume_tab(demo, is_token_ready):
                 gr.Radio(value="daily" if daily else "now"),
                 gr.Textbox(value=config.resume_schedule_time or "07:00", visible=daily),
                 gr.Radio(value=shutdown_type_text),
-                gr.Textbox(value=config.resume_shutdown_custom or "",
+                gr.Textbox(value=config.resume_shutdown_custom or "22:30",
                            visible=shutdown_type_text == CUSTOM_CHOICE),
                 gr.Button(value="🗓 保存定时开机计划" if daily else "🔄 开始监控并自动开机"),
             ]
