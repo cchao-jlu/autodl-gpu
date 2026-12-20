@@ -39,12 +39,13 @@ NAS/Docker 无人值守场景下，用户需要"蹲守开机"（等待原主机�
 
 ## 设计
 
-### 1. 配置（`data_object.py` 新增 5 字段）
+### 1. 配置（`data_object.py` 新增 resume_* 字段 7 个 + 蹲守创建页 1 个）
 
 ```python
 resume_schedule_enabled = False
 resume_schedule_time = "07:00"
 resume_instance_uuid = ""      # 定时开机的目标实例
+resume_interval_seconds = 30    # 单轮扫描间隔（秒），保存时校验 10–600
 resume_shutdown_type = "今晚 23:59"   # 枚举 + "自定义 HH:MM"
 resume_shutdown_custom = ""        # 自定义关机时刻，仅 resume_shutdown_type == "自定义 HH:MM" 时生效
 resume_max_wait_minutes = 120  # 单轮最长等待（分钟），沿用现有默认
@@ -55,10 +56,11 @@ resume_max_wait_minutes = 120  # 单轮最长等待（分钟），沿用现有�
 - `HuntingScheduler` 泛化为承载两个计划槽：`hunt`（现有）与 `resume`（新）。每个槽独立的 enabled/time/status/logs/线程；共用 `TIME_PATTERN`、`_next_fire`、`_new_event`、stale `running.state` 清理逻辑。
 - 新增 `_run_resume_round()`（同步方法，测试直调，模式同 `_run_round`）：
   1. 重读 Config：校验 `web_token`、`resume_instance_uuid` 非空 → 缺失则记录跳过、返回。
-  2. 互斥：`running.state` 存在 → 跳过记录；`_package_is_active()` → 跳过记录。
+  2. 互斥（builder-check Q1 裁决，双向）：定时开机轮触发时，若手动开机监控活跃（`resume_monitor.snapshot()[0]`）→ 跳过本轮并记录；手动"开始监控"时若定时开机轮活跃 → 拒绝提示。同一实例是最常见场景，不能豁免。此外照旧：`running.state` 存在 → 跳过；`_package_is_active()` → 跳过。
   3. touch `running.state`；deadline = clock() + resume_max_wait_minutes*60。
   4. 复用 `ResumeAttempt(instance_uuid)` 循环（沿用其状态机与 5 秒确认节奏）：done → 调 `update_instance_shutdown(uuid, 由 resume_shutdown_type 计算的 shutdown_at)` → 记录"已设今晚 23:59 关机" → break；`AuthorizeFailed`/`FailedError` → 记录停轮（计划保留）；瞬时读错误 → 重试；deadline 到 → 记录停轮。
   5. finally unlink `running.state`。
+- 停止路径（builder-check Q3 裁决）：定时开机轮与蹲守共享 `running.state` 语义——蹲守页的"停止"按钮（unlink 该文件）可停掉开机轮；开机页"停止监控"同样接 resume 槽位的 stop_run。两个页面状态行文案写明当前是哪个计划在跑。
 - 关机时间计算函数复用/提取 `wait.py` 现有逻辑为共享 helper：`end_of_day` 已在 `utils/helpers.py`；新写 `shutdown_at_from_type(type_text, now, custom_text=None)` 统一处理枚举 + 自定义：
   - `今晚 23:59` → `end_of_day(now)`（23:59:59）
   - `N 小时` → `now + timedelta(hours=N)`
@@ -83,7 +85,16 @@ resume_max_wait_minutes = 120  # 单轮最长等待（分钟），沿用现有�
 - 手动模式同样按所选关机选项在开机 done 后设置（新增行为，默认"今晚 23:59"防烧钱）。
 - 轮询：现有 `demo.load(..., every=2)` 扩展输出状态行与取消按钮。
 
-### 4. app.py
+### 4. 定时轮与手动开机的双向互斥（builder-check Q1）
+
+- 定时轮触发时手动监控活跃 → 跳过记录；手动开始时定时轮活跃 → 拒绝提示（写入 resume_ui 的 start 校验）。
+
+### 5. 蹲守创建页同步扩展（builder-check Q2 裁决）
+
+- 新增持久化字段 `shutdown_instance_custom_time = ""`；`hunting_start` 解析分支补"自定义 HH:MM"；`wait.py` 的关机时刻计算改用共享的 `shutdown_at_from_type()`（否则创建页选"自定义 22:30"会落到不关机——反目标）。
+- UI：创建页关机 Radio 扩枚举 + 自定义输入框，与开机页同构。
+
+### 6. app.py
 
 - `load_config`/`load_config_outputs` 增加新字段回显（定时开机的 mode/time/shutdown/instance 由 resume_schedule_* 映射）。
 - restore() 时两个槽位各自恢复（stale `running.state` 只清一次）。
@@ -97,6 +108,8 @@ resume_max_wait_minutes = 120  # 单轮最长等待（分钟），沿用现有�
 ## Review Focus
 
 0. 自定义关机时刻的时间语义：已过则顺延到明天（测试：now=23:00 设“22:30”→ 明天 22:30；now=21:00 设“22:30”→ 今天 22:30）；非法输入回退今晚 23:59 并警告；两页（蹲守创建/蹲守开机）解析结果一致（共享函数单测）。
+00. 手动开机监控与定时开机轮双向互斥（测试：双向各一——定时轮见手动活跃则跳过；手动 start 见定时轮活跃则拒）。
+000. 蹲守创建页自定义关机真正落盘生效（测试：wait.py 在 custom 分支调用 update_instance_shutdown 且时刻正确，而非落到不关机）。
 
 1. 开机成功但关机设置 API 失败 → 必须显式记录失败并保留轮次成功语义（测试：update_instance_shutdown 抛 FailedError）
 2. 到点时实例已 running → 跳过且**不触碰**其现有关机设置（测试：power_on 与 update_instance_shutdown 均未被调）
