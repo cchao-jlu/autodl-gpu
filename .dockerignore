@@ -1,0 +1,6 @@
+.git/
+runtime/
+docs/
+tests/
+.venv/
+*.md
