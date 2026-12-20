@@ -12,7 +12,8 @@ from requests import RequestException
 
 from gpuhunter.autodl_client import AutodlClient, FailedError, autodl_client
 from gpuhunter.data_object import RegionList, Config
-from gpuhunter.hunting_scheduler import hunting_scheduler, TIME_PATTERN, _next_fire
+from gpuhunter.hunting_scheduler import hunting_scheduler, _next_fire
+from gpuhunter.utils.shutdown import CUSTOM_CHOICE, SHUTDOWN_CHOICES, TIME_PATTERN
 from gpuhunter.resume_ui import build_resume_tab, resume_monitor
 from gpuhunter.package_ui import build_package_panel, package_monitor
 from gpuhunter.utils.helpers import json_dumps, validate_email
@@ -115,11 +116,17 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                         gr_keep_address_after_clone = gr.Checkbox(label="克隆后保持服务网址", value=True)
 
                 with gr.Accordion(open=False) as gr_shutdown_time_accordion:
-                    gr_shutdown_time_type = gr.Radio(
-                        show_label=False,
-                        choices=["今晚 23:59", "8 小时", "12 小时", "24 小时", "不关机"],
-                        value="今晚 23:59",
-                        info="创建实例时自动设置定时关机，防止忘记关闭后产生费用。")
+                    with gr.Group():
+                        gr_shutdown_time_type = gr.Radio(
+                            show_label=False,
+                            choices=SHUTDOWN_CHOICES,
+                            value="今晚 23:59",
+                            info="创建实例时自动设置定时关机，防止忘记关闭后产生费用。")
+                        gr_shutdown_custom_time = gr.Textbox(
+                            value="22:30",
+                            label="自定义关机时刻 (HH:MM)",
+                            visible=False,
+                            scale=1)
 
                 with gr.Accordion(open=False) as gr_email_notify_accordion:
                     with gr.Group():
@@ -353,7 +360,8 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
             return {
                 gr_shutdown_time_accordion: gr.Accordion(
                     f'定时关机{f"：{shutdown_time_type}" if shutdown_time_type else ""}'
-                )
+                ),
+                gr_shutdown_custom_time: gr.Textbox(visible=shutdown_time_type == CUSTOM_CHOICE),
             }
 
 
@@ -437,7 +445,8 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
         def hunting_start(hunt_mode, schedule_time, max_hunt_hours, gpu_types, regions, gpu_num, instance_num,
                           image_category, base_image, shared_image, private_image, expand_disk_gb,
                           clone_instances, copy_data_after_clone, keep_address_after_clone,
-                          shutdown_time_type, email_notify_sender, email_notify_smtp_password,
+                          shutdown_time_type, shutdown_custom_time,
+                          email_notify_sender, email_notify_smtp_password,
                           email_notify_smtp_server, scan_interval, shutdown_hunter_after_success):
             error_messages = []
             if hunt_mode == "now" and (hunting_scheduler.snapshot()[0] or hunting_scheduler.snapshot()[1]):
@@ -467,6 +476,9 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                     error_messages.append("请选择镜像")
             if not shutdown_time_type:
                 error_messages.append("请选择是否定时关机")
+            if shutdown_time_type == CUSTOM_CHOICE:
+                if not re.fullmatch(TIME_PATTERN, (shutdown_custom_time or "").strip()):
+                    error_messages.append("自定义关机时刻格式应为 HH:MM")
             if email_notify_sender:
                 try:
                     validate_email(email_notify_sender)
@@ -522,6 +534,8 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                     config.shutdown_instance_today = True
                 elif shutdown_time_type.endswith("小时"):
                     config.shutdown_instance_after_hours = int(re.findall("^\\d+", shutdown_time_type)[0])
+                config.shutdown_instance_custom_time = (shutdown_custom_time or "").strip() \
+                    if shutdown_time_type == CUSTOM_CHOICE else ""
 
                 config.shutdown_hunter_after_finished = shutdown_hunter_after_success
                 config.retry_interval_seconds = max(10, scan_interval)
@@ -729,7 +743,7 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
         )
 
         # 定时关机
-        gr_is_token_ready.change(update_shutdown_time_accordion, [gr_shutdown_time_type], [gr_shutdown_time_accordion])
+        gr_is_token_ready.change(update_shutdown_time_accordion, [gr_shutdown_time_type], [gr_shutdown_time_accordion, gr_shutdown_custom_time])
         gr_shutdown_time_type.change(
             update_shutdown_time_accordion,
             [gr_shutdown_time_type],
@@ -780,6 +794,7 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                 gr_copy_data_after_clone,
                 gr_keep_address_after_clone,
                 gr_shutdown_time_type,
+                gr_shutdown_custom_time,
                 gr_email_notify_sender,
                 gr_email_notify_smtp_password,
                 gr_email_notify_smtp_server,
@@ -969,8 +984,10 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                 gr_shutdown_time_type: gr.Radio(
                     value="今晚 23:59" if config.shutdown_instance_today
                     else f"{config.shutdown_instance_after_hours} 小时" if config.shutdown_instance_after_hours > 0
+                    else CUSTOM_CHOICE if getattr(config, "shutdown_instance_custom_time", "")
                     else "不关机"
                 ),
+                gr_shutdown_custom_time: gr.Textbox(value=getattr(config, "shutdown_instance_custom_time", "") or "22:30"),
                 gr_email_notify_sender: gr.Textbox(value=config.mail_sender),
                 gr_email_notify_smtp_password: gr.Textbox(value=config.mail_smtp_password),
                 gr_email_notify_smtp_server: gr.Textbox(
@@ -1052,6 +1069,7 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
         gr_copy_data_after_clone,
         gr_keep_address_after_clone,
         gr_shutdown_time_type,
+        gr_shutdown_custom_time,
         gr_email_notify_sender,
         gr_email_notify_smtp_password,
         gr_email_notify_smtp_server,

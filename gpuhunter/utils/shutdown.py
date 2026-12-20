@@ -5,13 +5,12 @@ flow use shutdown_at_from_type to translate a shutdown choice into a concrete
 datetime. TIME_PATTERN moved here from hunting_scheduler, which re-exports it
 so existing imports (app.py, tests) keep working.
 """
-import logging
 import re
 from datetime import timedelta
 
 from gpuhunter.utils.helpers import end_of_day
 
-logger = logging.getLogger(__name__)
+from main import logger
 
 TIME_PATTERN = r"^([01]\d|2[0-3]):([0-5]\d)$"
 
