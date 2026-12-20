@@ -134,11 +134,20 @@ class HuntingScheduler:
     def _run(self, time_text):
         stop = self._plan_stop
         try:
+            # Hold the fire target instead of recomputing it every wake-up: a real
+            # Event.wait routinely returns milliseconds past the HH:MM instant, and
+            # re-deriving the target from clock() then would roll it to tomorrow and
+            # silently skip a full day. The target only advances after the round runs,
+            # and always to the next HH:MM strictly after the fire instant, so a
+            # sub-second round cannot re-fire the same day either.
+            target = _next_fire(self._clock(), time_text)
             while not stop.is_set():
-                remaining = _next_fire(self._clock(), time_text) - self._clock()
+                remaining = target - self._clock()
                 if remaining <= 0:
                     self._run_round()
-                    # Recompute: the just-fired minute is past, so the next fire is tomorrow.
+                    # One round per day: base the next target on the fire instant
+                    # (+1s grace past HH:MM:00), not on the post-round clock.
+                    target = _next_fire(target + 1, time_text)
                     continue
                 if stop.wait(min(remaining, self._sleep_chunk)):
                     return

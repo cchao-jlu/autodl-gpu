@@ -142,6 +142,71 @@ class ScheduleLifecycleTests(unittest.TestCase):
         self.assertFalse(self.scheduler._thread.is_alive())
         self.scheduler._hunt.assert_not_called()  # round execution lands in Task 5, not the lifecycle
 
+    def test_wait_overshoot_still_fires_same_day(self):
+        # Regression (container smoke, 2026-12-20): a real Event.wait wakes a few
+        # milliseconds PAST the HH:MM instant; the loop must still fire today
+        # instead of recomputing the target and rolling it to tomorrow.
+        fired = threading.Event()
+        wait_args = []
+        self.now[0] = datetime.now().replace(
+            hour=7, minute=54, second=57, microsecond=0).timestamp()
+
+        def wait_advance(seconds):
+            # Every wake overshoots the requested timeout by 50ms of fake time,
+            # mirroring a real Event.wait returning late.
+            wait_args.append(seconds)
+            stopped = self.scheduler._plan_stop.is_set()
+            if not stopped and not fired.is_set():
+                self.now[0] += seconds + 0.05
+            return stopped
+
+        with patch.object(self.scheduler, "_run_round", side_effect=lambda: fired.set()), \
+                patch.object(self.scheduler._plan_stop, "wait", side_effect=wait_advance):
+            self.scheduler.schedule("07:55")
+            self.assertTrue(
+                fired.wait(timeout=2),
+                "round did not fire although the wait woke past the fire instant")
+            self.scheduler.cancel_plan()
+            self.scheduler._thread.join(timeout=2)
+        self.assertFalse(self.scheduler._thread.is_alive())
+        # The first wait must target the full remaining time (3s to 07:55), not a chunk cap.
+        self.assertAlmostEqual(wait_args[0], 3.0, places=6)
+        self.scheduler._hunt.assert_not_called()
+
+    def test_fast_round_does_not_refire_same_day(self):
+        # A round finishing within the fired minute must not immediately re-fire:
+        # after firing, the next target is tomorrow even if the clock barely moved.
+        fired_count = []
+        first_round_done = threading.Event()
+        self.now[0] = datetime.now().replace(
+            hour=7, minute=54, second=57, microsecond=0).timestamp()
+
+        def round_once():
+            fired_count.append(1)
+            first_round_done.set()
+            # A sub-second round: the clock deliberately does not advance here.
+
+        def wait_advance(seconds):
+            # Time advances only while approaching the fire instant; after the
+            # mock round the fake clock freezes, so any refire must come from a
+            # zero-remaining busy loop, not from waiting a real day.
+            if self.scheduler._plan_stop.is_set() or first_round_done.is_set():
+                return self.scheduler._plan_stop.is_set()
+            self.now[0] += seconds
+            return False
+
+        with patch.object(self.scheduler, "_run_round", side_effect=round_once), \
+                patch.object(self.scheduler._plan_stop, "wait", side_effect=wait_advance):
+            self.scheduler.schedule("07:55")
+            self.assertTrue(first_round_done.wait(timeout=2))
+            # Give a refiring implementation time to re-enter the round.
+            import time as time_module
+            time_module.sleep(0.2)
+            self.scheduler.cancel_plan()
+            self.scheduler._thread.join(timeout=2)
+        self.assertEqual(fired_count, [1], "round re-fired the same day")
+        self.scheduler._hunt.assert_not_called()
+
     def test_restore_clears_stale_running_state(self):
         # A leftover running.state from a previous process must be removed on restore.
         stale = Path(self.tempdir, "running.state")
