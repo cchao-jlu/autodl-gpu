@@ -36,6 +36,9 @@ docker load < /boot/gpu-hunter-latest.tar.gz
 
 ## 二、Unraid Add Container 参数
 
+> 提示：仓库已提供 Docker Template（`docs/unraid/gpu-hunter.xml`）。若镜像已导入本机，Add Container → Template 选择 `gpu-hunter` 即可自动填充以下参数；手动配置时按下表填写。
+
+
 在 Unraid 的 Docker 页面 → Add Container 中按以下参数配置：
 
 | 参数 | 值 |
