@@ -75,6 +75,14 @@ class Config(DataObjectMixin):
     schedule_enabled = False
     schedule_time = "07:55"
     max_hunt_hours = 6
+    resume_schedule_enabled = False
+    resume_schedule_time = "07:00"
+    resume_instance_uuid = ""
+    resume_interval_seconds = 30
+    resume_shutdown_type = "今晚 23:59"
+    resume_shutdown_custom = ""
+    resume_max_wait_minutes = 120
+    shutdown_instance_custom_time = ""
     retry_interval_seconds = 30
     mail_notify = False
     mail_receipt = ""

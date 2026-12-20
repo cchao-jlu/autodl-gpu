@@ -466,5 +466,124 @@ class RoundExecutionTests(unittest.TestCase):
         self.scheduler._hunt.assert_called_with(allow_host_shutdown=False)
 
 
+class SchedulerDualSlotTests(unittest.TestCase):
+    # Scheduled-resume Task 1: the scheduler generalizes to two plan slots ("hunt"
+    # keeps the reviewed single-slot behavior; "resume" is new, round stubbed).
+    # These tests pin the new resume-slot API and the eight resume Config fields;
+    # the untouched classes above remain the regression gate for hunt behavior.
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.tempdir = self.temp.name
+        data_patcher = patch.object(data_object, "DATA_DIR", self.tempdir)
+        data_patcher.start()
+        self.addCleanup(data_patcher.stop)
+        logger_patcher = patch("gpuhunter.hunting_scheduler.logger")
+        logger_patcher.start()
+        self.addCleanup(logger_patcher.stop)
+        self.now = [datetime.now().replace(hour=8, minute=0, second=0, microsecond=0).timestamp()]
+        self.scheduler = HuntingScheduler(
+            clock=lambda: self.now[0], state_dir=self.tempdir, hunt=Mock(),
+        )
+        self.addCleanup(self.cleanup_scheduler)
+
+    def cleanup_scheduler(self):
+        self.scheduler.cancel_plan()
+        self.scheduler.cancel_resume_plan()
+        for slot_thread in (self.scheduler._thread, self.scheduler._slots["resume"].thread):
+            if slot_thread is not None:
+                slot_thread.join(timeout=2)
+
+    def write_config(self, **fields):
+        config = Config()
+        for key, value in fields.items():
+            setattr(config, key, value)
+        config.save()
+
+    def test_resume_config_fields_defaults_and_roundtrip(self):
+        # The eight new resume/shutdown fields carry usable defaults and survive a JSON roundtrip.
+        self.assertFalse(Config().resume_schedule_enabled)
+        self.assertEqual(Config().resume_schedule_time, "07:00")
+        self.assertEqual(Config().resume_instance_uuid, "")
+        self.assertEqual(Config().resume_interval_seconds, 30)
+        self.assertEqual(Config().resume_shutdown_type, "今晚 23:59")
+        self.assertEqual(Config().resume_shutdown_custom, "")
+        self.assertEqual(Config().resume_max_wait_minutes, 120)
+        self.assertEqual(Config().shutdown_instance_custom_time, "")
+        config = Config()
+        config.resume_schedule_enabled = True
+        config.resume_schedule_time = "09:15"
+        config.resume_instance_uuid = "u-123"
+        config.resume_interval_seconds = 45
+        config.resume_shutdown_type = "自定义"
+        config.resume_shutdown_custom = "22:30"
+        config.resume_max_wait_minutes = 60
+        config.shutdown_instance_custom_time = "22:30"
+        config.save()
+        reloaded = Config().load()
+        self.assertTrue(reloaded.resume_schedule_enabled)
+        self.assertEqual(reloaded.resume_schedule_time, "09:15")
+        self.assertEqual(reloaded.resume_instance_uuid, "u-123")
+        self.assertEqual(reloaded.resume_interval_seconds, 45)
+        self.assertEqual(reloaded.resume_shutdown_type, "自定义")
+        self.assertEqual(reloaded.resume_shutdown_custom, "22:30")
+        self.assertEqual(reloaded.resume_max_wait_minutes, 60)
+        self.assertEqual(reloaded.shutdown_instance_custom_time, "22:30")
+
+    def test_resume_snapshot_idle(self):
+        # Fresh scheduler: resume slot idle, hunt slot untouched.
+        self.assertEqual(self.scheduler.resume_snapshot(), (False, False, "尚未启用定时开机。", ""))
+        self.assertEqual(self.scheduler.snapshot(), (False, False, "尚未启用定时蹲守。", ""))
+
+    def test_schedule_resume_validates_time(self):
+        # Same TIME_PATTERN gate as the hunt schedule; Config untouched, no worker started.
+        for bad in ("7:55", "25:00", "07:5", "abc", "", "24:00"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.scheduler.schedule_resume(bad)
+        self.assertFalse(Config().load().resume_schedule_enabled)
+        self.assertIsNone(self.scheduler._slots["resume"].thread)
+        self.assertFalse(self.scheduler.resume_snapshot()[0])
+
+    def test_schedule_resume_persists_and_arms(self):
+        # schedule_resume("08:30") persists the resume fields and arms only the resume slot;
+        # the hunt slot and its config fields stay untouched.
+        self.scheduler.schedule_resume("08:30")
+        stored = Config().load()
+        self.assertTrue(stored.resume_schedule_enabled)
+        self.assertEqual(stored.resume_schedule_time, "08:30")
+        self.assertFalse(stored.schedule_enabled)
+        snapshot = self.scheduler.resume_snapshot()
+        self.assertTrue(snapshot[0])
+        self.assertIn("08:30", snapshot[2])
+        self.assertFalse(self.scheduler.snapshot()[0])
+
+    def test_cancel_resume_plan_persists_and_sync_clears(self):
+        # Same cancel semantics as the hunt slot: the flag clears synchronously under
+        # the lock, before the worker thread has necessarily finished shutting down.
+        self.scheduler.schedule_resume("08:30")
+        thread = self.scheduler._slots["resume"].thread
+        self.assertTrue(self.scheduler.resume_snapshot()[0])
+        self.scheduler.cancel_resume_plan()
+        self.assertFalse(Config().load().resume_schedule_enabled)
+        self.assertFalse(self.scheduler.resume_snapshot()[0])
+        thread.join(timeout=2)
+        self.assertFalse(self.scheduler.resume_snapshot()[0])
+
+    def test_restore_arms_resume_slot_only_when_enabled(self):
+        # Enabled resume config re-arms the resume slot; disabled leaves it alone.
+        # The hunt slot is independent: it stays unarmed when only resume is enabled.
+        self.write_config(resume_schedule_enabled=True, resume_schedule_time="07:55")
+        self.scheduler.restore()
+        snapshot = self.scheduler.resume_snapshot()
+        self.assertTrue(snapshot[0])
+        self.assertIn("07:55", snapshot[2])
+        self.assertFalse(self.scheduler.snapshot()[0])
+        self.scheduler.cancel_resume_plan()
+        self.write_config(resume_schedule_enabled=False, resume_schedule_time="07:55")
+        self.scheduler.restore()
+        self.assertFalse(self.scheduler.resume_snapshot()[0])
+        self.assertFalse(Config().load().resume_schedule_enabled)
+
+
 if __name__ == "__main__":
     unittest.main()

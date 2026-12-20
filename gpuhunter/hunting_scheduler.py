@@ -3,10 +3,17 @@
 The plan lifecycle (schedule, cancel_plan, persist, restore, stop_run) mirrors
 ResumeMonitor's Lock/Event/daemon-thread skeleton. The daemon worker (`_run`)
 waits until the configured HH:MM fires each day, then runs one synchronous
-hunting round (`_run_round`) via try_to_create_instances. The round touches
-running.state to mutually exclude manual hunts, caps itself at
-config.max_hunt_hours, retries transient network errors, and stops on hard
-failures while keeping the daily plan alive.
+round via the slot's round function. The round touches running.state to
+mutually exclude manual hunts, retries transient network errors, and stops on
+hard failures while keeping the daily plan alive.
+
+Scheduled-resume Task 1: the scheduler is generalized to two independent plan
+slots sharing the same lifecycle skeleton. The "hunt" slot preserves the
+reviewed single-slot behavior byte-for-byte at the public API level
+(snapshot/schedule/cancel_plan/restore/stop_run and the private attributes the
+tests bind to: _plan_stop, _thread, _run_round); the "resume" slot adds
+schedule_resume/cancel_resume_plan/resume_snapshot with its round function
+stubbed for Task 4.
 """
 
 import os
@@ -26,6 +33,9 @@ from main import DATA_DIR, logger
 
 TIME_PATTERN = r"^([01]\d|2[0-3]):([0-5]\d)$"
 
+HUNT_SLOT = "hunt"
+RESUME_SLOT = "resume"
+
 
 def _next_fire(now, time_text):
     """Next local timestamp matching today's HH:MM; rolls to tomorrow once the minute has passed."""
@@ -42,8 +52,20 @@ def _new_event():
     return threading.Event()
 
 
+class _Slot:
+    """One plan slot's private state; all reads/writes happen under HuntingScheduler._lock."""
+
+    def __init__(self, idle_status):
+        self.stop = threading.Event()
+        self.plan_active = False
+        self.round_active = False
+        self.status = idle_status
+        self.logs = deque(maxlen=200)
+        self.thread = None
+
+
 class HuntingScheduler:
-    """One shared, cancellable daily plan per Hunter process; all state reads/writes under self._lock."""
+    """Two independent daily plans (hunt/resume) per Hunter process; all state reads/writes under self._lock."""
 
     def __init__(self, clock=None, sleep_chunk=30.0, state_dir=None, hunt=None, package_is_active=None):
         self._clock = clock or time.time
@@ -52,48 +74,94 @@ class HuntingScheduler:
         self._hunt = hunt or try_to_create_instances
         self._package_is_active = package_is_active
         self._lock = threading.Lock()
-        self._plan_stop = threading.Event()
-        self._plan_active = False
-        self._round_active = False
-        self._thread = None
-        self._status = "尚未启用定时蹲守。"
-        self._logs = deque(maxlen=200)
+        self._slots = {
+            HUNT_SLOT: _Slot("尚未启用定时蹲守。"),
+            RESUME_SLOT: _Slot("尚未启用定时开机。"),
+        }
+
+    # Backward-compatible private bindings: the reviewed tests (and cleanup
+    # helpers) patch and join the hunt slot's worker through these names.
+    @property
+    def _plan_stop(self):
+        return self._slots[HUNT_SLOT].stop
+
+    @property
+    def _thread(self):
+        return self._slots[HUNT_SLOT].thread
 
     def snapshot(self):
         with self._lock:
-            return self._plan_active, self._round_active, self._status, "\n".join(self._logs)
+            hunt = self._slots[HUNT_SLOT]
+            return hunt.plan_active, hunt.round_active, hunt.status, "\n".join(hunt.logs)
+
+    def resume_snapshot(self):
+        with self._lock:
+            resume = self._slots[RESUME_SLOT]
+            return resume.plan_active, resume.round_active, resume.status, "\n".join(resume.logs)
+
+    def _record_on(self, slot_name, message):
+        slot = self._slots[slot_name]
+        with self._lock:
+            slot.status = message
+            slot.logs.append(f"[{datetime.now():%H:%M:%S}] {message}")
+        logger.info("[定时开机] %s" if slot_name == RESUME_SLOT else "[定时蹲守] %s", message)
 
     def _record(self, message):
-        with self._lock:
-            self._status = message
-            self._logs.append(f"[{datetime.now():%H:%M:%S}] {message}")
-        logger.info("[定时蹲守] %s", message)
+        self._record_on(HUNT_SLOT, message)
 
     def schedule(self, time_text):
         if not isinstance(time_text, str) or not re.fullmatch(TIME_PATTERN, time_text):
             raise ValueError("定时时间格式须为 HH:MM，例如 07:55。")
         with self._lock:
-            thread = self._thread
+            thread = self._slots[HUNT_SLOT].thread
             if thread is not None and thread.is_alive():
                 # An old worker is waiting or mid-round; ask it to stop and join it below.
-                self._plan_stop.set()
+                self._slots[HUNT_SLOT].stop.set()
             else:
                 thread = None
         if thread is not None:
             thread.join(timeout=2)
-        self._persist(True, time_text)
+        self._persist_hunt(True, time_text)
         self._record(f"已设定每日 {time_text} 开始蹲守。")
-        self._start_worker(time_text)
+        # Historical _run_round binding: instance-level test patches of that name
+        # keep intercepting the hunt worker (class alias -> _run_hunt_round).
+        self._start_worker(HUNT_SLOT, self._run_round, time_text)
 
     def cancel_plan(self):
-        self._persist(False, None)
+        self._persist_hunt(False, None)
         self._record("已取消定时蹲守计划。")
         with self._lock:
             # Clear the flag synchronously instead of racing the worker's finally:
             # snapshot() right after cancel_plan() must deterministically report
             # the plan inactive (same guarantee the UI status poll relies on).
-            self._plan_active = False
-            self._plan_stop.set()
+            self._slots[HUNT_SLOT].plan_active = False
+            self._slots[HUNT_SLOT].stop.set()
+
+    def schedule_resume(self, time_text):
+        if not isinstance(time_text, str) or not re.fullmatch(TIME_PATTERN, time_text):
+            raise ValueError("定时时间格式须为 HH:MM，例如 07:55。")
+        with self._lock:
+            thread = self._slots[RESUME_SLOT].thread
+            if thread is not None and thread.is_alive():
+                # An old worker is waiting or mid-round; ask it to stop and join it below.
+                self._slots[RESUME_SLOT].stop.set()
+            else:
+                thread = None
+        if thread is not None:
+            thread.join(timeout=2)
+        self._persist_resume(True, time_text)
+        self._record_on(RESUME_SLOT, f"已设定每日 {time_text} 开始开机。")
+        self._start_worker(RESUME_SLOT, self._run_resume_round, time_text)
+
+    def cancel_resume_plan(self):
+        self._persist_resume(False, None)
+        self._record_on(RESUME_SLOT, "已取消定时开机计划。")
+        with self._lock:
+            # Same synchronous-clear guarantee as cancel_plan: resume_snapshot()
+            # right after cancel_resume_plan() must deterministically report the
+            # plan inactive.
+            self._slots[RESUME_SLOT].plan_active = False
+            self._slots[RESUME_SLOT].stop.set()
 
     def restore(self):
         # Threads cannot survive a process restart; any leftover state file is stale.
@@ -101,48 +169,65 @@ class HuntingScheduler:
         if os.path.exists(running_file):
             os.unlink(running_file)
         config = Config().load()
-        if not config.schedule_enabled:
-            self._record("定时蹲守未启用。")
+        self._restore_slot(HUNT_SLOT, config.schedule_enabled, config.schedule_time)
+        self._restore_slot(RESUME_SLOT, config.resume_schedule_enabled, config.resume_schedule_time)
+
+    def _restore_slot(self, slot_name, enabled, time_text):
+        if not enabled:
+            self._record_on(slot_name, "定时蹲守未启用。" if slot_name == HUNT_SLOT else "定时开机未启用。")
             return
-        time_text = config.schedule_time
         if not isinstance(time_text, str) or not re.fullmatch(TIME_PATTERN, time_text):
-            self._record(f"已跳过无效的定时时间 {time_text!r}，请在设置中重新开启。")
+            self._record_on(
+                slot_name,
+                f"已跳过无效的定时时间 {time_text!r}，请在设置中重新开启。")
             return
         hour, minute = (int(part) for part in time_text.split(":"))
         today_fire = datetime.fromtimestamp(self._clock()).replace(
             hour=hour, minute=minute, second=0, microsecond=0)
         if today_fire.timestamp() < self._clock():
-            self._record(f"已错过今天 {time_text} 的蹲守，下次明天 {time_text}。")
+            self._record_on(slot_name, f"已错过今天 {time_text} 的蹲守，下次明天 {time_text}。")
         else:
-            self._record(f"已恢复定时蹲守计划，下次今天 {time_text}。")
-        self._persist(True, time_text)
-        self._start_worker(time_text)
+            self._record_on(slot_name, f"已恢复定时蹲守计划，下次今天 {time_text}。")
+        if slot_name == HUNT_SLOT:
+            self._persist_hunt(True, time_text)
+            self._start_worker(HUNT_SLOT, self._run_round, time_text)
+        else:
+            self._persist_resume(True, time_text)
+            self._start_worker(RESUME_SLOT, self._run_resume_round, time_text)
 
-    def _persist(self, enabled, time_text):
+    def _persist_hunt(self, enabled, time_text):
         config = Config().load()
         config.schedule_enabled = enabled
         if time_text is not None:
             config.schedule_time = time_text
         config.save()
 
-    def _start_worker(self, time_text):
+    def _persist_resume(self, enabled, time_text):
+        config = Config().load()
+        config.resume_schedule_enabled = enabled
+        if time_text is not None:
+            config.resume_schedule_time = time_text
+        config.save()
+
+    def _start_worker(self, slot_name, round_fn, time_text):
+        slot = self._slots[slot_name]
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if slot.thread is not None and slot.thread.is_alive():
                 # The stale worker ignored the join timeout; give the new plan its own event.
-                self._plan_stop = threading.Event()
+                slot.stop = threading.Event()
             else:
                 # Reuse the event so callers holding a reference see the same handle.
-                self._plan_stop.clear()
-            self._plan_active = True
-            self._thread = threading.Thread(target=self._run, args=(time_text,), daemon=True)
+                slot.stop.clear()
+            slot.plan_active = True
+            slot.thread = threading.Thread(target=self._run, args=(slot_name, round_fn, time_text), daemon=True)
             try:
-                self._thread.start()
+                slot.thread.start()
             except Exception:
-                self._plan_active = False
+                slot.plan_active = False
                 raise
 
-    def _run(self, time_text):
-        stop = self._plan_stop
+    def _run(self, slot_name, round_fn, time_text):
+        stop = self._slots[slot_name].stop
         try:
             # Hold the fire target instead of recomputing it every wake-up: a real
             # Event.wait routinely returns milliseconds past the HH:MM instant, and
@@ -154,22 +239,24 @@ class HuntingScheduler:
             while not stop.is_set():
                 remaining = target - self._clock()
                 if remaining <= 0:
-                    self._run_round()
+                    round_fn()
                     # One round per day: base the next target on the fire instant
                     # (+1s grace past HH:MM:00), not on the post-round clock.
                     target = _next_fire(target + 1, time_text)
                     continue
                 if stop.wait(min(remaining, self._sleep_chunk)):
                     return
-            if stop is self._plan_stop:
-                self._record("定时蹲守已停止。")
+            if stop is self._slots[slot_name].stop:
+                self._record_on(slot_name, "定时开机已停止。" if slot_name == RESUME_SLOT else "定时蹲守已停止。")
         except Exception as error:
-            self._record(f"定时蹲守线程异常退出：{error}")
+            self._record_on(slot_name,
+                            f"定时开机线程异常退出：{error}" if slot_name == RESUME_SLOT
+                            else f"定时蹲守线程异常退出：{error}")
         finally:
             with self._lock:
                 # A replaced worker must not clear the replacement plan's active flag.
-                if stop is self._plan_stop:
-                    self._plan_active = False
+                if stop is self._slots[slot_name].stop:
+                    self._slots[slot_name].plan_active = False
 
     def _missing_config_reason(self, config):
         # Mirrors the required fields enforced by app.py hunting_start; a scheduled
@@ -190,7 +277,8 @@ class HuntingScheduler:
             return "请选择镜像（当前镜像类别缺少对应的镜像字段）。"
         return None
 
-    def _run_round(self):
+    def _run_hunt_round(self):
+        # Renamed from _run_round (scheduled-resume Task 1 dual-slot refactor).
         # Synchronous single round; runs on the worker thread in production and is
         # called directly by tests. cancel_plan must NOT interrupt a live round:
         # this method never checks self._plan_stop.
@@ -208,7 +296,7 @@ class HuntingScheduler:
             return
         open(running_file, "a").close()
         with self._lock:
-            self._round_active = True
+            self._slots[HUNT_SLOT].round_active = True
         # Pace on a local event that cancel_plan never sets: sleeping on
         # self._plan_stop would return immediately once a cancel lands mid-round,
         # collapsing the retry interval into a zero-delay API-hammering loop.
@@ -243,9 +331,18 @@ class HuntingScheduler:
                 pace.wait(min(config.retry_interval_seconds, remaining))
         finally:
             with self._lock:
-                self._round_active = False
+                self._slots[HUNT_SLOT].round_active = False
             # stop_run() races on this file; unlink(missing_ok=True) keeps both sides safe.
             Path(running_file).unlink(missing_ok=True)
+
+    # Kept as an alias so instance-level patches of the historical name keep
+    # routing into the hunt round during the dual-slot refactor window.
+    _run_round = _run_hunt_round
+
+    def _run_resume_round(self):
+        # Implemented in scheduled-resume Task 4: reuse the ResumeAttempt state
+        # machine plus update_instance_shutdown.
+        raise NotImplementedError
 
     def stop_run(self):
         # Idempotent: the running round exits at its next file/deadline checkpoint.
