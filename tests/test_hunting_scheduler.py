@@ -94,9 +94,14 @@ class ScheduleLifecycleTests(unittest.TestCase):
 
     def test_cancel_plan_persists_disabled(self):
         # schedule then cancel_plan: Config disabled, snapshot plan_active False.
+        # cancel_plan clears _plan_active synchronously under the lock: the first
+        # assertion must hold regardless of worker-thread timing, and it must
+        # still hold after the worker has finished shutting down.
         self.scheduler.schedule("07:55")
         self.scheduler.cancel_plan()
         self.assertFalse(Config().load().schedule_enabled)
+        self.assertFalse(self.scheduler.snapshot()[0])
+        self.scheduler._thread.join(timeout=2)
         self.assertFalse(self.scheduler.snapshot()[0])
 
     def test_cancel_exits_wait_promptly(self):

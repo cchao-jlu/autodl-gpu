@@ -89,6 +89,10 @@ class HuntingScheduler:
         self._persist(False, None)
         self._record("已取消定时蹲守计划。")
         with self._lock:
+            # Clear the flag synchronously instead of racing the worker's finally:
+            # snapshot() right after cancel_plan() must deterministically report
+            # the plan inactive (same guarantee the UI status poll relies on).
+            self._plan_active = False
             self._plan_stop.set()
 
     def restore(self):
