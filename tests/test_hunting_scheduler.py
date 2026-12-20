@@ -716,6 +716,28 @@ class ResumeRoundTests(unittest.TestCase):
         self.assertIn("已达到最长等待", self.scheduler.resume_snapshot()[2])
         self.assertFalse(self.running_file.exists())
 
+    def test_stop_run_ends_resume_round(self):
+        # stop_run() unlinks running.state; the resume round exits at its next
+        # checkpoint instead of scanning again, mirroring the hunt round
+        # (RoundExecutionTests.test_stop_run_ends_round).
+        self.write_resume_config()
+
+        def unlink_state_and_read(_):
+            self.running_file.unlink(missing_ok=True)  # simulates stop_run() from the UI thread
+            # Push the fake clock past the deadline so a run without the
+            # mid-loop checkpoint still terminates (at the deadline) quickly.
+            self.now[0] += 121 * 60
+            return resume_instance()
+
+        self.client.get_instance.side_effect = unlink_state_and_read
+        pace = Mock()
+        with patch("gpuhunter.hunting_scheduler._new_event", return_value=pace, create=True):
+            self.scheduler._run_resume_round()
+        self.client.get_instance.assert_called_once()
+        self.client.power_on_instance.assert_not_called()
+        self.assertIn("已被停止", self.scheduler.resume_snapshot()[2])
+        self.assertFalse(self.running_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

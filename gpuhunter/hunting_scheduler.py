@@ -404,6 +404,11 @@ class HuntingScheduler:
                         break
                     if state == "stopped":
                         break
+                # stop_run() unlinks running.state; the round then exits at this
+                # checkpoint on its next pass (same semantics as the hunt round).
+                if not os.path.exists(running_file):
+                    self._record_on(RESUME_SLOT, "开机蹲守已被停止，本轮结束。")
+                    break
                 remaining = deadline - self._clock()
                 if remaining <= 0:
                     self._record_on(RESUME_SLOT,

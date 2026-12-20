@@ -20,6 +20,10 @@ from gpuhunter.utils.helpers import json_dumps, validate_email
 from main import LOGS_DIR, logger, DATA_DIR
 
 hunting_scheduler._package_is_active = lambda: package_monitor.snapshot()[0]
+# Scheduled-resume Task 5: Direction 1 of the two-way mutex — a live manual
+# monitor makes the scheduled resume round skip. Injected via the private
+# attribute the round actually reads (constructor kwarg would need a rebuild).
+hunting_scheduler._resume_monitor_is_active = lambda: resume_monitor.snapshot()[0]
 hunting_scheduler.restore()
 
 css = """
