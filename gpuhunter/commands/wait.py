@@ -8,7 +8,7 @@ from gpuhunter.utils.helpers import end_of_day
 from main import logger
 
 
-def after_finished(config, created_instance_names=None):
+def after_finished(config, created_instance_names=None, allow_host_shutdown=True):
     # 如果需要，发送完成邮件
     if config.mail_notify and created_instance_names:
         from gpuhunter.utils.mail import send_mail
@@ -35,13 +35,13 @@ def after_finished(config, created_instance_names=None):
             logger.error(f"邮件发送失败，请确认邮件设置正确。"
                          f" Email sending failed, please check the email settings are correct.")
     # 尝试关机
-    if config.shutdown_hunter_after_finished:
+    if allow_host_shutdown and config.shutdown_hunter_after_finished:
         logger.info(f"任务完成，现在关机。"
                     f" Mission accomplished, shutdown hunter now.")
         os.system("shutdown -h")
 
 
-def try_to_create_instances():
+def try_to_create_instances(allow_host_shutdown=True):
     from gpuhunter.autodl_client import (
         autodl_client, resolve_image_info,
         get_running_instances, get_available_machines
@@ -107,7 +107,7 @@ def try_to_create_instances():
     # 检查是否需要创建实例
     if instance_to_create_num == 0:
         # 如果没有，就立刻完成
-        after_finished(config)
+        after_finished(config, allow_host_shutdown=allow_host_shutdown)
         return True
     else:
         # 如果需要，就创建实例
@@ -176,7 +176,7 @@ def try_to_create_instances():
                 # 创建的实例达到要求的数量后，完成
                 logger.info(f"{instance_to_create_num} 个实例创建完毕。"
                             f" {instance_to_create_num} requested instances are created.")
-                after_finished(config, created_instance_names)
+                after_finished(config, created_instance_names, allow_host_shutdown=allow_host_shutdown)
                 return True
     return False
 
