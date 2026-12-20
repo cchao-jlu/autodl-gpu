@@ -3,7 +3,7 @@
   <Name>gpu-hunter</Name>
   <TemplateURL>https://raw.githubusercontent.com/cchao-jlu/autodl-gpu/main/docs/unraid/gpu-hunter.xml</TemplateURL>
   <Project>https://github.com/cchao-jlu/autodl-gpu</Project>
-  <Registry>gpu-hunter:latest</Registry>
+  <Repository>gpu-hunter:latest</Repository>
   <Network>bridge</Network>
   <Overview>AutoDL GPU Hunter：蹲守 AutoDL 显卡实例，支持每日定时蹲守创建与定时开机，可配置实例定时关机（含自定义时刻）。凭据保存在 runtime/data/config.json，请勿暴露给不受信任的设备。</Overview>
   <Category>Tools:</Category>
