@@ -36,6 +36,12 @@ def _next_fire(now, time_text):
     return candidate.timestamp()
 
 
+def _new_event():
+    # Factory indirection so tests can patch the round's pacing event without
+    # touching the worker's plan-stop event.
+    return threading.Event()
+
+
 class HuntingScheduler:
     """One shared, cancellable daily plan per Hunter process; all state reads/writes under self._lock."""
 
@@ -199,6 +205,11 @@ class HuntingScheduler:
         open(running_file, "a").close()
         with self._lock:
             self._round_active = True
+        # Pace on a local event that cancel_plan never sets: sleeping on
+        # self._plan_stop would return immediately once a cancel lands mid-round,
+        # collapsing the retry interval into a zero-delay API-hammering loop.
+        # cancel must not interrupt a live round — it also must not accelerate it.
+        pace = _new_event()
         try:
             deadline = self._clock() + config.max_hunt_hours * 3600
             while True:
@@ -222,9 +233,10 @@ class HuntingScheduler:
                 if remaining <= 0:
                     self._record(f"已达到最长蹲守时间 {config.max_hunt_hours} 小时，本轮结束。")
                     break
-                # stop_run() unlinks running.state; wait returns early only via the
-                # plan-stop event, which the round deliberately ignores.
-                self._plan_stop.wait(min(config.retry_interval_seconds, remaining))
+                # stop_run() unlinks running.state; the round then exits at this
+                # checkpoint on its next pass. pace.wait keeps the retry interval:
+                # cancel_plan never sets it, so a mid-round cancel cannot shorten it.
+                pace.wait(min(config.retry_interval_seconds, remaining))
         finally:
             with self._lock:
                 self._round_active = False

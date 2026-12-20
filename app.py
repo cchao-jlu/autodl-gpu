@@ -630,10 +630,14 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
 
         def update_hunt_mode(mode):
             if mode == "daily":
+                plan_active, round_active, _status, _logs = hunting_scheduler.snapshot()
                 return {
                     gr_schedule_time: gr.Textbox(visible=True),
                     gr_max_hunt_hours: gr.Slider(visible=True),
-                    gr_schedule_cancel: gr.Button(visible=hunting_scheduler.snapshot()[0]),
+                    # During a live round the stop button is the correct control;
+                    # revealing 取消定时 here would let cancel_plan() set the event
+                    # while a round is in flight.
+                    gr_schedule_cancel: gr.Button(visible=plan_active and not round_active),
                     gr_shutdown_hunter_after_success: gr.Radio(visible=False),
                     gr_hunting_start_button: gr.Button(value="🗓 保存定时计划"),
                 }

@@ -325,13 +325,14 @@ class RoundExecutionTests(unittest.TestCase):
 
     def test_round_retries_on_request_exception(self):
         # A network blip must not kill the round: retry after retry_interval_seconds.
+        # The round paces on a local event (created via the _new_event factory),
+        # not on _plan_stop, so cancelling the plan cannot collapse the interval.
         self.write_valid_config()
         waits = []
-        def record_wait(seconds):
-            waits.append(seconds)
-            return False
+        pace = Mock()
+        pace.wait.side_effect = lambda seconds: waits.append(seconds) or False
         self.scheduler._hunt.side_effect = [requests.ConnectionError("网络中断"), True]
-        with patch.object(self.scheduler._plan_stop, "wait", side_effect=record_wait):
+        with patch("gpuhunter.hunting_scheduler._new_event", return_value=pace, create=True):
             self.scheduler._run_round()
         self.assertEqual(self.scheduler._hunt.call_count, 2)
         self.scheduler._hunt.assert_called_with(allow_host_shutdown=False)
@@ -355,20 +356,24 @@ class RoundExecutionTests(unittest.TestCase):
             self.now[0] += 4000  # > 1 * 3600
             return False
         self.scheduler._hunt.side_effect = burn_deadline_and_lose
-        with patch.object(self.scheduler._plan_stop, "wait", side_effect=lambda seconds: False) as wait:
+        pace = Mock()
+        with patch("gpuhunter.hunting_scheduler._new_event", return_value=pace, create=True):
             self.scheduler._run_round()
         self.assertEqual(self.scheduler._hunt.call_count, 1)
-        wait.assert_not_called()
+        pace.wait.assert_not_called()
         self.assertIn("最长", self.scheduler.snapshot()[2])
         self.assertFalse(self.running_file.exists())
 
     def test_stop_run_ends_round(self):
         # stop_run() unlinks running.state; the round exits at its next checkpoint
-        # instead of hunting again.
+        # instead of hunting again. The loop must reach that checkpoint via the
+        # local pace event (never waiting on _plan_stop).
         self.write_valid_config()
+
         def unlink_state_and_lose(allow_host_shutdown):
             self.running_file.unlink()  # simulates stop_run() from the UI thread
             return False
+
         self.scheduler._hunt.side_effect = unlink_state_and_lose
         self.scheduler._run_round()
         self.scheduler._hunt.assert_called_once()
@@ -396,6 +401,64 @@ class RoundExecutionTests(unittest.TestCase):
         thread.join(timeout=2)
         self.assertFalse(thread.is_alive())
         self.assertFalse(self.scheduler.snapshot()[0])
+
+    def test_cancel_during_losing_round_keeps_retry_pacing(self):
+        # Regression (final review Issue 1): cancel_plan() sets _plan_stop, which
+        # _run_round used to sleep on for pacing. Once set, every wait returned
+        # True immediately, collapsing the retry interval into a zero-delay
+        # API-hammering loop. The round must pace on a local event that cancel
+        # never touches, and cancel must not end a live losing round early.
+        self.write_valid_config()
+        hunt_calls = []
+        entered = threading.Event()
+        first_hunt_done = threading.Event()
+
+        def losing_hunt(allow_host_shutdown):
+            hunt_calls.append(allow_host_shutdown)
+            if len(hunt_calls) == 1:
+                entered.set()
+                first_hunt_done.wait(timeout=5)
+                return False
+            # Second attempt: simulate stop_run() from the UI thread so the round
+            # exits at its next checkpoint instead of looping to the deadline.
+            self.running_file.unlink(missing_ok=True)
+            return False
+
+        self.scheduler._hunt.side_effect = losing_hunt
+        pace_waits = []
+        release_pace = threading.Event()
+
+        def pace_wait(seconds):
+            pace_waits.append(seconds)
+            release_pace.wait(timeout=5)
+            return False
+
+        pace = Mock()
+        pace.wait.side_effect = pace_wait
+        with patch("gpuhunter.hunting_scheduler._new_event",
+                   return_value=pace, create=True):
+            # Fire time equals the fake now (08:00:00), so the worker enters
+            # _run_round on its first loop pass without any wait.
+            self.scheduler.schedule("08:00")
+            thread = self.scheduler._thread
+            self.assertTrue(entered.wait(timeout=2), "round did not start")
+            self.scheduler.cancel_plan()
+            self.assertTrue(thread.is_alive(), "cancel must not interrupt a live round")
+            self.assertTrue(self.scheduler.snapshot()[1], "round must still be active after cancel")
+            first_hunt_done.set()
+            # The next pacing wait must target the full retry interval on the
+            # local pace event, not a plan-stop event cancel already set.
+            import time as time_module
+            wait_deadline = time_module.monotonic() + 2
+            while not pace_waits and time_module.monotonic() < wait_deadline:
+                time_module.sleep(0.01)
+            self.assertEqual(pace_waits, [30],
+                             "round must pace on the retry interval after cancel")
+            release_pace.set()
+            thread.join(timeout=2)
+        self.assertFalse(thread.is_alive(), "round must end at the stop_run checkpoint")
+        self.assertEqual(hunt_calls, [False, False])
+        self.scheduler._hunt.assert_called_with(allow_host_shutdown=False)
 
 
 if __name__ == "__main__":
