@@ -3,7 +3,7 @@ import os
 from datetime import datetime
 
 from gpuhunter.utils.helpers import snake_case
-from main import DATA_DIR
+from main import DATA_DIR, logger
 
 
 class DataObjectMixin:
@@ -72,6 +72,17 @@ class Config(DataObjectMixin):
     shutdown_instance_after_hours = 0
     shutdown_instance_today = True
     shutdown_hunter_after_finished = False
+    schedule_enabled = False
+    schedule_time = "07:55"
+    max_hunt_hours = 6
+    resume_schedule_enabled = False
+    resume_schedule_time = "07:00"
+    resume_instance_uuid = ""
+    resume_interval_seconds = 30
+    resume_shutdown_type = "今晚 23:59"
+    resume_shutdown_custom = ""
+    resume_max_wait_minutes = 120
+    shutdown_instance_custom_time = ""
     retry_interval_seconds = 30
     mail_notify = False
     mail_receipt = ""
@@ -86,19 +97,31 @@ class RegionList(DataObjectMixin):
     list = []
 
     def fetch(self, client=None):
-        from gpuhunter.autodl_client import autodl_client
+        from gpuhunter.autodl_client import FailedError, TransientReadError, autodl_client
         client = client or autodl_client
         regions = []
         for r in client.get_regions():
-            regions.append({
-                **r,
-                "gpu_types": [
+            try:
+                gpu_types = [
                     {
                         "gpu_type": next(iter(g.keys())),
                         **next(iter(g.values())),
                     }
                     for g in client.get_region_gpu_types(r["region_sign"])
                 ]
+            except FailedError as error:
+                if error.code == "AuthorizeFailed" or isinstance(error, TransientReadError):
+                    raise
+                # An account without access to one region (e.g. “无当前资源访问权限”)
+                # must not fail the whole region list: skip it and warn.
+                logger.warning(
+                    "跳过无法访问的地区（%s）：%s",
+                    r.get("region_name") or r["region_sign"], error,
+                )
+                continue
+            regions.append({
+                **r,
+                "gpu_types": gpu_types,
             })
         self.list = regions
 

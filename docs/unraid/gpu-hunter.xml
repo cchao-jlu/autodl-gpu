@@ -1,0 +1,16 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Container>
+  <Name>gpu-hunter</Name>
+  <TemplateURL>https://raw.githubusercontent.com/cchao-jlu/autodl-gpu/main/docs/unraid/gpu-hunter.xml</TemplateURL>
+  <Project>https://github.com/cchao-jlu/autodl-gpu</Project>
+  <Repository>gpu-hunter:latest</Repository>
+  <Network>bridge</Network>
+  <Overview>AutoDL GPU Hunter：蹲守 AutoDL 显卡实例，支持每日定时蹲守创建与定时开机，可配置实例定时关机（含自定义时刻）。凭据保存在 runtime/data/config.json，请勿暴露给不受信任的设备。</Overview>
+  <Category>Tools:</Category>
+  <WebUI>http://[IP]:[PORT:7860]/</WebUI>
+  <Icon>https://raw.githubusercontent.com/cchao-jlu/autodl-gpu/main/docs/monkey.png</Icon>
+  <Config Name="转发端口" Target="7860" Default="7860" Mode="tcp" Description="宿主端口，默认 7860" Type="Port" Display="always" Required="true" Mask="false">7860</Config>
+  <Config Name="数据目录（配置/定时计划）" Target="/app/runtime/data" Default="/mnt/user/appdata/gpu-hunter/data" Mode="rw" Description="保存 config.json；重启后定时计划自动恢复" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/gpu-hunter/data</Config>
+  <Config Name="日志目录" Target="/app/runtime/logs" Default="/mnt/user/appdata/gpu-hunter/logs" Mode="rw" Description="Web 运行日志" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/gpu-hunter/logs</Config>
+  <Config Name="时区" Target="TZ" Default="Asia/Shanghai" Mode="" Description="定时触发按容器本地时间；镜像内置 Asia/Shanghai，无需修改" Type="Variable" Display="advanced" Required="false" Mask="false">Asia/Shanghai</Config>
+</Container>

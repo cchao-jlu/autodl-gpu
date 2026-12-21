@@ -9,6 +9,7 @@ from datetime import datetime
 import requests
 
 from gpuhunter.autodl_client import FailedError, get_default_client
+from gpuhunter.utils.shutdown import shutdown_at_from_type
 from main import logger
 
 
@@ -140,11 +141,16 @@ class ResumeMonitor:
             self._logs.append(f"[{datetime.now():%H:%M:%S}] {message}")
         logger.info("[蹲守开机] %s", message)
 
-    def start(self, instance_uuid, interval_seconds, wait_minutes, confirmed=False):
+    def start(self, instance_uuid, interval_seconds, wait_minutes, confirmed=False,
+              shutdown_type=None, shutdown_custom="", scheduled_round_active=None):
         if confirmed is not True:
             raise ValueError("请确认自动开机后会产生实例运行费用。")
         if not isinstance(instance_uuid, str) or not instance_uuid.strip():
             raise ValueError("请先刷新并选择一个已关机实例。")
+        if scheduled_round_active is not None and scheduled_round_active():
+            # Direction 2 of the two-way mutex with the scheduled resume round:
+            # only one power-on owner per process, checked before the active gate.
+            raise ValueError("定时开机轮正在运行，请先停止后再手动监控。")
         try:
             interval = float(interval_seconds)
             duration = float(wait_minutes)
@@ -161,7 +167,10 @@ class ResumeMonitor:
             self._status = "正在读取实例状态…"
             self._active = True
             self._thread = threading.Thread(
-                target=self._run, args=(instance_uuid.strip(), interval, duration), daemon=True,
+                target=self._run,
+                args=(instance_uuid.strip(), interval, duration),
+                kwargs={"shutdown_type": shutdown_type, "shutdown_custom": shutdown_custom},
+                daemon=True,
             )
             try:
                 self._thread.start()
@@ -175,7 +184,7 @@ class ResumeMonitor:
                 self._stop.set()
                 self._status = "正在停止；已发出的开机请求仍可能完成，请以官网状态为准。"
 
-    def _run(self, instance_uuid, interval, duration):
+    def _run(self, instance_uuid, interval, duration, shutdown_type=None, shutdown_custom=""):
         deadline = time.monotonic() + duration * 60
         attempt = ResumeAttempt(instance_uuid)
         try:
@@ -200,7 +209,12 @@ class ResumeMonitor:
                 if state == "stopped" and attempt.request_sent:
                     message += "开机请求已发出，请在官网确认结果；停止监控不会关机。"
                 self._record(message)
-                if state in ("done", "stopped"):
+                if state == "done":
+                    if shutdown_type is not None and shutdown_type != "不关机":
+                        self._book_shutdown(client, attempt.instance_uuid,
+                                            shutdown_type, shutdown_custom)
+                    return
+                if state == "stopped":
                     return
                 delay = min(5 if state == "confirming" else interval, max(0, deadline - time.monotonic()))
                 if attempt.confirm_until is not None:
@@ -218,3 +232,16 @@ class ResumeMonitor:
         finally:
             with self._lock:
                 self._active = False
+
+    def _book_shutdown(self, client, instance_uuid, shutdown_type, shutdown_custom):
+        # Best-effort shutdown booking after a successful manual power-on: a
+        # failed shutdown call must not turn the finished monitor into an error.
+        shutdown_at = shutdown_at_from_type(shutdown_type, datetime.now(), shutdown_custom)
+        if shutdown_at is None:
+            return
+        try:
+            client.update_instance_shutdown(instance_uuid, shutdown_at)
+        except (FailedError, requests.RequestException):
+            self._record("开机成功，但定时关机设置失败，请到官网手动设置。")
+        else:
+            self._record(f"已设置实例定时关机：{shutdown_at:%Y-%m-%d %H:%M}")

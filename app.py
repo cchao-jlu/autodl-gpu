@@ -1,4 +1,5 @@
 import json
+import os
 import os.path
 import re
 import shutil
@@ -11,10 +12,19 @@ from requests import RequestException
 
 from gpuhunter.autodl_client import AutodlClient, FailedError, autodl_client
 from gpuhunter.data_object import RegionList, Config
+from gpuhunter.hunting_scheduler import hunting_scheduler, _next_fire
+from gpuhunter.utils.shutdown import CUSTOM_CHOICE, SHUTDOWN_CHOICES, TIME_PATTERN
 from gpuhunter.resume_ui import build_resume_tab, resume_monitor
 from gpuhunter.package_ui import build_package_panel, package_monitor
 from gpuhunter.utils.helpers import json_dumps, validate_email
 from main import LOGS_DIR, logger, DATA_DIR
+
+hunting_scheduler._package_is_active = lambda: package_monitor.snapshot()[0]
+# Scheduled-resume Task 5: Direction 1 of the two-way mutex — a live manual
+# monitor makes the scheduled resume round skip. Injected via the private
+# attribute the round actually reads (constructor kwarg would need a rebuild).
+hunting_scheduler._resume_monitor_is_active = lambda: resume_monitor.snapshot()[0]
+hunting_scheduler.restore()
 
 css = """
 .block.error-message, .block.success-message { padding: var(--block-padding); }
@@ -110,11 +120,17 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                         gr_keep_address_after_clone = gr.Checkbox(label="克隆后保持服务网址", value=True)
 
                 with gr.Accordion(open=False) as gr_shutdown_time_accordion:
-                    gr_shutdown_time_type = gr.Radio(
-                        show_label=False,
-                        choices=["今晚 23:59", "8 小时", "12 小时", "24 小时", "不关机"],
-                        value="今晚 23:59",
-                        info="创建实例时自动设置定时关机，防止忘记关闭后产生费用。")
+                    with gr.Group():
+                        gr_shutdown_time_type = gr.Radio(
+                            show_label=False,
+                            choices=SHUTDOWN_CHOICES,
+                            value="今晚 23:59",
+                            info="创建实例时自动设置定时关机，防止忘记关闭后产生费用。")
+                        gr_shutdown_custom_time = gr.Textbox(
+                            value="22:30",
+                            label="自定义关机时刻 (HH:MM)",
+                            visible=False,
+                            scale=1)
 
                 with gr.Accordion(open=False) as gr_email_notify_accordion:
                     with gr.Group():
@@ -155,19 +171,34 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                     )
 
         with gr.Group() as gr_payg_actions:
+            gr_hunt_mode = gr.Radio(
+                choices=[("立刻开始", "now"), ("每天定时", "daily")],
+                value="now",
+                show_label=False,
+                info="每天定时会在设定时间自动开始蹲守，最长蹲守时间到后自动停止，计划保留次日继续。"
+            )
+            gr_schedule_time = gr.Textbox(value="07:55", label="定时时间 (HH:MM)", visible=False)
+            gr_max_hunt_hours = gr.Slider(
+                minimum=1, maximum=24, value=6, step=1,
+                label="单轮最长蹲守 (小时)", visible=False,
+            )
             gr_hunting_start_button = gr.Button("🙈 开始蹲守", variant="primary", size="lg")
             gr_hunting_error = gr.Markdown(elem_classes=["error-message"], visible=False)
             gr_hunting_stop_button = gr.Button("🤚 停止", variant="stop", size="lg", visible=False)
             gr_hunting_logs = gr.Textbox(label="🙉 正在蹲守", autoscroll=True, lines=10, visible=False)
+            with gr.Row(equal_height=True):
+                gr_schedule_status = gr.Markdown(visible=False)
+                gr_schedule_cancel = gr.Button("取消定时", size="sm", visible=False)
 
         build_package_panel(demo, gr_is_token_ready, gr_charge_type, [
             gr_gpu_types, gr_regions, gr_gpu_num, gr_instance_num, gr_image_category,
             gr_base_image, gr_shared_image, gr_private_image, gr_scan_interval,
         ])
         gr_charge_type.input(
-            lambda mode: [gr.update(visible=mode == "payg") for _ in range(6)], gr_charge_type,
+            lambda mode: [gr.update(visible=mode == "payg") for _ in range(11)], gr_charge_type,
             [gr_payg_actions, gr_clone_instances_accordion, gr_shutdown_time_accordion,
-             gr_expand_disk_accordion, gr_email_notify_accordion, gr_shutdown_hunter_after_success], queue=False,
+             gr_expand_disk_accordion, gr_email_notify_accordion, gr_shutdown_hunter_after_success,
+             gr_hunt_mode, gr_schedule_time, gr_max_hunt_hours, gr_schedule_status, gr_schedule_cancel], queue=False,
         )
 
 
@@ -333,7 +364,8 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
             return {
                 gr_shutdown_time_accordion: gr.Accordion(
                     f'定时关机{f"：{shutdown_time_type}" if shutdown_time_type else ""}'
-                )
+                ),
+                gr_shutdown_custom_time: gr.Textbox(visible=shutdown_time_type == CUSTOM_CHOICE),
             }
 
 
@@ -414,12 +446,21 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
             }
 
 
-        def hunting_start(gpu_types, regions, gpu_num, instance_num, image_category, base_image, shared_image,
-                          private_image, expand_disk_gb, clone_instances, copy_data_after_clone,
-                          keep_address_after_clone, shutdown_time_type, email_notify_sender,
-                          email_notify_smtp_password, email_notify_smtp_server, scan_interval,
-                          shutdown_hunter_after_success):
+        def hunting_start(hunt_mode, schedule_time, max_hunt_hours, gpu_types, regions, gpu_num, instance_num,
+                          image_category, base_image, shared_image, private_image, expand_disk_gb,
+                          clone_instances, copy_data_after_clone, keep_address_after_clone,
+                          shutdown_time_type, shutdown_custom_time,
+                          email_notify_sender, email_notify_smtp_password,
+                          email_notify_smtp_server, scan_interval, shutdown_hunter_after_success):
             error_messages = []
+            if hunt_mode == "now" and (hunting_scheduler.snapshot()[0] or hunting_scheduler.snapshot()[1]):
+                error_messages.append("请先取消或停止定时蹲守。")
+            if hunt_mode == "daily":
+                schedule_time = (schedule_time or "").strip()
+                if not re.fullmatch(TIME_PATTERN, schedule_time):
+                    error_messages.append("定时时间格式应为 HH:MM")
+                if hunting_scheduler.snapshot()[1]:
+                    error_messages.append("请先停止正在运行的定时蹲守")
             if package_monitor.snapshot()[0]:
                 error_messages.append("请先停止套餐抢购。")
             if not gpu_types:
@@ -439,6 +480,9 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                     error_messages.append("请选择镜像")
             if not shutdown_time_type:
                 error_messages.append("请选择是否定时关机")
+            if shutdown_time_type == CUSTOM_CHOICE:
+                if not re.fullmatch(TIME_PATTERN, (shutdown_custom_time or "").strip()):
+                    error_messages.append("自定义关机时刻格式应为 HH:MM")
             if email_notify_sender:
                 try:
                     validate_email(email_notify_sender)
@@ -494,11 +538,31 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                     config.shutdown_instance_today = True
                 elif shutdown_time_type.endswith("小时"):
                     config.shutdown_instance_after_hours = int(re.findall("^\\d+", shutdown_time_type)[0])
+                config.shutdown_instance_custom_time = (shutdown_custom_time or "").strip() \
+                    if shutdown_time_type == CUSTOM_CHOICE else ""
 
                 config.shutdown_hunter_after_finished = shutdown_hunter_after_success
                 config.retry_interval_seconds = max(10, scan_interval)
 
                 update_email_config(config, email_notify_sender, email_notify_smtp_server, email_notify_smtp_password)
+
+                if hunt_mode == "daily":
+                    config.schedule_enabled = True
+                    config.schedule_time = schedule_time.strip()
+                    config.max_hunt_hours = int(max_hunt_hours)
+                    # 保存设置
+                    config.save()
+                    hunting_scheduler.schedule(schedule_time)
+                    plan_active, _, status, _ = hunting_scheduler.snapshot()
+                    yield {
+                        gr_hunting_start_button: gr.Button(value="🗓 保存定时计划", visible=True),
+                        gr_hunting_error: gr.Markdown(visible=False),
+                        gr_hunting_stop_button: gr.Button(visible=False),
+                        gr_hunting_logs: gr.Textbox(visible=False),
+                        gr_schedule_status: gr.Markdown(visible=bool(plan_active), value=status),
+                        gr_schedule_cancel: gr.Button(visible=bool(plan_active)),
+                    }
+                    return
 
                 # 保存设置
                 config.save()
@@ -555,6 +619,7 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
         def hunting_stop():
             # 重置运行标记
             Path(os.path.join(DATA_DIR, "running.state")).unlink(missing_ok=True)
+            hunting_scheduler.stop_run()
             return {
                 gr_hunting_start_button: gr.Button(visible=True),
                 gr_hunting_error: gr.Markdown(visible=False, value=""),
@@ -579,6 +644,61 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                 gr_hunting_stop_button: gr.Button(visible=is_hunting),
                 gr_hunting_logs: gr.Textbox(visible=is_hunting),
             }
+
+
+        def update_hunt_mode(mode):
+            if mode == "daily":
+                plan_active, round_active, _status, _logs = hunting_scheduler.snapshot()
+                return {
+                    gr_schedule_time: gr.Textbox(visible=True),
+                    gr_max_hunt_hours: gr.Slider(visible=True),
+                    # During a live round the stop button is the correct control;
+                    # revealing 取消定时 here would let cancel_plan() set the event
+                    # while a round is in flight.
+                    gr_schedule_cancel: gr.Button(visible=plan_active and not round_active),
+                    gr_shutdown_hunter_after_success: gr.Radio(visible=False),
+                    gr_hunting_start_button: gr.Button(value="🗓 保存定时计划"),
+                }
+            return {
+                gr_schedule_time: gr.Textbox(visible=False),
+                gr_max_hunt_hours: gr.Slider(visible=False),
+                gr_schedule_cancel: gr.Button(visible=False),
+                gr_shutdown_hunter_after_success: gr.Radio(visible=True),
+                gr_hunting_start_button: gr.Button(value="🙈 开始蹲守"),
+            }
+
+
+        def scheduler_status():
+            plan_active, round_active, status, _ = hunting_scheduler.snapshot()
+            if round_active:
+                status_markdown = gr.Markdown(visible=True, value="正在定时蹲守")
+                cancel_visible = False
+            elif plan_active:
+                time_text = Config().load().schedule_time
+                next_fire = ""
+                if isinstance(time_text, str) and re.fullmatch(TIME_PATTERN, time_text.strip()):
+                    time_text = time_text.strip()
+                    next_fire = datetime.fromtimestamp(_next_fire(time.time(), time_text)).strftime("%Y-%m-%d %H:%M")
+                if next_fire:
+                    status_markdown = gr.Markdown(visible=True, value=f"已排期：每天 {time_text}（下次 {next_fire}）")
+                else:
+                    status_markdown = gr.Markdown(visible=True, value=status)
+                cancel_visible = True
+            else:
+                status_markdown = gr.Markdown(visible=False)
+                cancel_visible = False
+            is_hunting = os.path.exists(os.path.join(DATA_DIR, "running.state"))
+            return {
+                gr_schedule_status: status_markdown,
+                gr_schedule_cancel: gr.Button(visible=cancel_visible),
+                gr_hunting_start_button: gr.Button(visible=not is_hunting),
+                gr_hunting_stop_button: gr.Button(visible=is_hunting),
+            }
+
+
+        def cancel_schedule():
+            hunting_scheduler.cancel_plan()
+            return scheduler_status()
 
 
         # GPU 和地区
@@ -627,11 +747,11 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
         )
 
         # 定时关机
-        gr_is_token_ready.change(update_shutdown_time_accordion, [gr_shutdown_time_type], [gr_shutdown_time_accordion])
+        gr_is_token_ready.change(update_shutdown_time_accordion, [gr_shutdown_time_type], [gr_shutdown_time_accordion, gr_shutdown_custom_time])
         gr_shutdown_time_type.change(
             update_shutdown_time_accordion,
             [gr_shutdown_time_type],
-            [gr_shutdown_time_accordion],
+            [gr_shutdown_time_accordion, gr_shutdown_custom_time],
             show_progress=False,
         )
 
@@ -649,10 +769,22 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
             [gr_email_notify_accordion, gr_email_notify_send_output],
         )
 
+        # 定时蹲守模式切换
+        gr_hunt_mode.input(
+            update_hunt_mode,
+            [gr_hunt_mode],
+            [gr_schedule_time, gr_max_hunt_hours, gr_schedule_cancel, gr_shutdown_hunter_after_success,
+             gr_hunting_start_button],
+            show_progress="hidden",
+        )
+
         # 开始
         hunting_job = gr_hunting_start_button.click(
             hunting_start,
             [
+                gr_hunt_mode,
+                gr_schedule_time,
+                gr_max_hunt_hours,
                 gr_gpu_types,
                 gr_regions,
                 gr_gpu_num,
@@ -666,6 +798,7 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                 gr_copy_data_after_clone,
                 gr_keep_address_after_clone,
                 gr_shutdown_time_type,
+                gr_shutdown_custom_time,
                 gr_email_notify_sender,
                 gr_email_notify_smtp_password,
                 gr_email_notify_smtp_server,
@@ -677,7 +810,16 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                 gr_hunting_error,
                 gr_hunting_stop_button,
                 gr_hunting_logs,
+                gr_schedule_status,
+                gr_schedule_cancel,
             ]
+        )
+
+        gr_schedule_cancel.click(
+            cancel_schedule,
+            None,
+            [gr_schedule_status, gr_schedule_cancel, gr_hunting_start_button, gr_hunting_stop_button],
+            show_progress="hidden",
         )
 
         gr_hunting_stop_button.click(
@@ -704,6 +846,8 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
 
         # 日志
         demo.load(read_output_logs, None, gr_hunting_logs, every=1)
+        demo.load(scheduler_status, None, [gr_schedule_status, gr_schedule_cancel, gr_hunting_start_button,
+                                           gr_hunting_stop_button], every=2, show_progress="hidden")
 
     gr_resume_tab = build_resume_tab(demo, gr_is_token_ready)
 
@@ -844,8 +988,10 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                 gr_shutdown_time_type: gr.Radio(
                     value="今晚 23:59" if config.shutdown_instance_today
                     else f"{config.shutdown_instance_after_hours} 小时" if config.shutdown_instance_after_hours > 0
+                    else CUSTOM_CHOICE if getattr(config, "shutdown_instance_custom_time", "")
                     else "不关机"
                 ),
+                gr_shutdown_custom_time: gr.Textbox(value=getattr(config, "shutdown_instance_custom_time", "") or "22:30"),
                 gr_email_notify_sender: gr.Textbox(value=config.mail_sender),
                 gr_email_notify_smtp_password: gr.Textbox(value=config.mail_smtp_password),
                 gr_email_notify_smtp_server: gr.Textbox(
@@ -853,6 +999,10 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
                 ),
                 gr_scan_interval: gr.Slider(value=config.retry_interval_seconds),
                 gr_shutdown_hunter_after_success: gr.Radio(value=config.shutdown_hunter_after_finished),
+                gr_hunt_mode: gr.Radio(value="daily" if config.schedule_enabled else "now"),
+                gr_schedule_time: gr.Textbox(value=config.schedule_time),
+                gr_max_hunt_hours: gr.Slider(value=config.max_hunt_hours),
+                gr_schedule_status: gr.Markdown(visible=False),
             }
         else:
             return login_error(
@@ -923,15 +1073,20 @@ with gr.Blocks(title="AutoDL GPU Hunter", theme=gr.themes.Default(text_size="lg"
         gr_copy_data_after_clone,
         gr_keep_address_after_clone,
         gr_shutdown_time_type,
+        gr_shutdown_custom_time,
         gr_email_notify_sender,
         gr_email_notify_smtp_password,
         gr_email_notify_smtp_server,
         gr_scan_interval,
         gr_shutdown_hunter_after_success,
+        gr_hunt_mode,
+        gr_schedule_time,
+        gr_max_hunt_hours,
+        gr_schedule_status,
     ]
     demo.load(load_config, None, load_config_outputs)
     gr_token_save_button.click(save_token, [gr_token_input], load_config_outputs)
     gr_token_clear_button.click(clear_token, None, load_config_outputs)
 
 if __name__ == "__main__":
-    demo.launch(server_name="127.0.0.1", share=False)
+    demo.launch(server_name=os.environ.get("GRADIO_SERVER_NAME", "127.0.0.1"), share=False)

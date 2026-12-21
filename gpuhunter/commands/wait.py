@@ -1,14 +1,30 @@
 import os
 import time
-from datetime import timedelta, datetime
+from datetime import datetime
 from smtplib import SMTPException
 
 from gpuhunter.autodl_client import FailedError, TransientReadError
-from gpuhunter.utils.helpers import end_of_day
+from gpuhunter.utils.shutdown import CUSTOM_CHOICE, shutdown_at_from_type
 from main import logger
 
 
-def after_finished(config, created_instance_names=None):
+def resolve_shutdown_at(config, now):
+    """Resolve the config's instance shutdown setting into a datetime (or None).
+
+    A non-empty shutdown_instance_custom_time wins; otherwise the legacy
+    after_hours/today flags are expressed via shutdown_at_from_type, keeping
+    behavior for existing configs byte-for-byte identical.
+    """
+    if getattr(config, "shutdown_instance_custom_time", ""):
+        return shutdown_at_from_type(CUSTOM_CHOICE, now, config.shutdown_instance_custom_time)
+    if config.shutdown_instance_after_hours:
+        return shutdown_at_from_type(f"{config.shutdown_instance_after_hours} 小时", now)
+    if config.shutdown_instance_today:
+        return shutdown_at_from_type("今晚 23:59", now)
+    return None
+
+
+def after_finished(config, created_instance_names=None, allow_host_shutdown=True):
     # 如果需要，发送完成邮件
     if config.mail_notify and created_instance_names:
         from gpuhunter.utils.mail import send_mail
@@ -35,13 +51,13 @@ def after_finished(config, created_instance_names=None):
             logger.error(f"邮件发送失败，请确认邮件设置正确。"
                          f" Email sending failed, please check the email settings are correct.")
     # 尝试关机
-    if config.shutdown_hunter_after_finished:
+    if allow_host_shutdown and config.shutdown_hunter_after_finished:
         logger.info(f"任务完成，现在关机。"
                     f" Mission accomplished, shutdown hunter now.")
         os.system("shutdown -h")
 
 
-def try_to_create_instances():
+def try_to_create_instances(allow_host_shutdown=True):
     from gpuhunter.autodl_client import (
         autodl_client, resolve_image_info,
         get_running_instances, get_available_machines
@@ -107,7 +123,7 @@ def try_to_create_instances():
     # 检查是否需要创建实例
     if instance_to_create_num == 0:
         # 如果没有，就立刻完成
-        after_finished(config)
+        after_finished(config, allow_host_shutdown=allow_host_shutdown)
         return True
     else:
         # 如果需要，就创建实例
@@ -148,11 +164,7 @@ def try_to_create_instances():
                     # 设置实例名称
                     autodl_client.update_instance_name(instance_uuid, "🎁🐒")
                     # 设置定时关机
-                    shutdown_at = None
-                    if config.shutdown_instance_after_hours:
-                        shutdown_at = datetime.now() + timedelta(hours=config.shutdown_instance_after_hours)
-                    elif config.shutdown_instance_today:
-                        shutdown_at = end_of_day(datetime.now())
+                    shutdown_at = resolve_shutdown_at(config, datetime.now())
                     if shutdown_at:
                         logger.debug(
                             f"shutdown planned, instance_uuid: {instance_uuid!r}, shutdown_at: {shutdown_at!r}")
@@ -176,7 +188,7 @@ def try_to_create_instances():
                 # 创建的实例达到要求的数量后，完成
                 logger.info(f"{instance_to_create_num} 个实例创建完毕。"
                             f" {instance_to_create_num} requested instances are created.")
-                after_finished(config, created_instance_names)
+                after_finished(config, created_instance_names, allow_host_shutdown=allow_host_shutdown)
                 return True
     return False
 
